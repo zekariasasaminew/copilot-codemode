@@ -7,7 +7,7 @@ import * as nodeModule from 'node:module';
 import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createAgentScopes } from './agents.mjs';
+import { createAgentScopes, SUBAGENT_ENDED_EVENTS } from './agents.mjs';
 import { createCatalog } from './catalog.mjs';
 import { readConfig } from './config.mjs';
 import { createLedger } from './ledger.mjs';
@@ -76,8 +76,7 @@ session = await sdk.joinSession({
   tools: manifest.tools.map((t) => ({ ...t, handler: handlers[t.name] })),
 });
 for (const type of scopes.events) session.on(type, scopes.observe);
-session.on('subagent.completed', (event) => sandbox.forget(event.agentId));
-session.on('subagent.failed', (event) => sandbox.forget(event.agentId));
+for (const type of SUBAGENT_ENDED_EVENTS) session.on(type, (event) => sandbox.forget(event.agentId));
 // A history that cannot be read leaves only the live events: unknown subagents stay refused.
 Promise.resolve()
   .then(() => session.getEvents())

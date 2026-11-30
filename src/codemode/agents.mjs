@@ -28,15 +28,18 @@ function allowedBy(list) {
   return (f) => listed('*') || listed(f.name) || (f.server !== undefined && (listed(`${f.server}/${f.tool}`) || listed(`${f.server}/*`)));
 }
 
+// Copilot's events for a subagent that finished, successfully or not.
+export const SUBAGENT_ENDED_EVENTS = ['subagent.completed', 'subagent.failed'];
+
 export function createAgentScopes() {
   const lists = new Map();
+  const ended = (event) => lists.delete(event.agentId);
   const handlers = {
     'subagent.started': (event) => {
       if (FULL_TOOLSET_AGENT_TYPES.includes(event.data?.agentType)) lists.set(event.agentId, null);
     },
     'subagent.selected': (event) => lists.set(event.agentId, event.data?.tools ?? null),
-    'subagent.completed': (event) => lists.delete(event.agentId),
-    'subagent.failed': (event) => lists.delete(event.agentId),
+    ...Object.fromEntries(SUBAGENT_ENDED_EVENTS.map((type) => [type, ended])),
   };
 
   // Applies one session event about a subagent.

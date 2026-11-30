@@ -3698,15 +3698,16 @@ function allowedBy(list) {
   const listed = (name) => entries.has(name.toLowerCase());
   return (f) => listed("*") || listed(f.name) || f.server !== void 0 && (listed(`${f.server}/${f.tool}`) || listed(`${f.server}/*`));
 }
+var SUBAGENT_ENDED_EVENTS = ["subagent.completed", "subagent.failed"];
 function createAgentScopes() {
   const lists = /* @__PURE__ */ new Map();
+  const ended = (event) => lists.delete(event.agentId);
   const handlers2 = {
     "subagent.started": (event) => {
       if (FULL_TOOLSET_AGENT_TYPES.includes(event.data?.agentType)) lists.set(event.agentId, null);
     },
     "subagent.selected": (event) => lists.set(event.agentId, event.data?.tools ?? null),
-    "subagent.completed": (event) => lists.delete(event.agentId),
-    "subagent.failed": (event) => lists.delete(event.agentId)
+    ...Object.fromEntries(SUBAGENT_ENDED_EVENTS.map((type) => [type, ended]))
   };
   function observe(event) {
     if (event.agentId) handlers2[event.type]?.(event);
@@ -4522,7 +4523,6 @@ session = await sdk.joinSession({
   tools: manifest.tools.map((t) => ({ ...t, handler: handlers[t.name] }))
 });
 for (const type of scopes.events) session.on(type, scopes.observe);
-session.on("subagent.completed", (event) => sandbox.forget(event.agentId));
-session.on("subagent.failed", (event) => sandbox.forget(event.agentId));
+for (const type of SUBAGENT_ENDED_EVENTS) session.on(type, (event) => sandbox.forget(event.agentId));
 Promise.resolve().then(() => session.getEvents()).then(scopes.replay).catch((err) => log("session history unreadable", err.message)).finally(historyReplayed);
 log("joined", { node: process.version, strip: typeof nodeModule2.stripTypeScriptTypes, session: session.sessionId });
