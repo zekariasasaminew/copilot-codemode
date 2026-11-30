@@ -48,11 +48,14 @@ function tsType(schema, depth) {
 }
 
 function declaration(f, learned) {
-  const key = qualifiedName(f);
   const returns = learned.returns ?? 'unknown';
-  const methodNotes = learned.byMethod.map(({ method, shape }) => ` * returns when method=${method}: ${shape}`).join('\n');
-  const doc = `/**\n * ${oneLine(f.description, DESCRIPTION_CHARS)}${methodNotes ? `\n${methodNotes}` : ''}${returns === 'unknown' && !learned.byMethod.length ? '\n * Return shape not learned yet: inspect a small sample first.' : ''}\n */`;
-  return `${doc}\n${key}(input: ${tsType(f.schema, 1)}): Promise<${returns}>;`;
+  const notes = [
+    f.renamed && `Copilot tool ${f.name}, renamed to avoid a name clash.`,
+    ...learned.byMethod.map(({ method, shape }) => `returns when method=${method}: ${shape}`),
+    returns === 'unknown' && !learned.byMethod.length && 'Return shape not learned yet: inspect a small sample first.',
+  ].filter(Boolean);
+  const doc = [oneLine(f.description, DESCRIPTION_CHARS), ...notes].map((line) => ` * ${line}`).join('\n');
+  return `/**\n${doc}\n */\n${qualifiedName(f)}(input: ${tsType(f.schema, 1)}): Promise<${returns}>;`;
 }
 
 const words = (s) =>

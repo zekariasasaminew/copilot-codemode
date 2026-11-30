@@ -89,6 +89,20 @@ const TESTS = [
     },
   },
   {
+    // Copilot never sends subagent.selected for general-purpose subagents, which have every
+    // tool: run_code must still work for them (#5).
+    name: 'general-purpose-subagent-uses-run-code',
+    flags: ALLOW_ALL,
+    prompt:
+      'Use the task tool with agent_type "general-purpose" to delegate the task below, passing the task text exactly as written. When it finishes, reply with only the JSON it reported.\n\nTask:\n' +
+      exact('const items = await probe.list_items({ count: 3 });\nreturn { listed: items.length };'),
+    check: ({ ledger, run }) => {
+      const fromSubagent = run.events.some((e) => e.type === 'tool.execution_start' && e.data.toolName === 'run_code' && e.agentId);
+      const l = last(ledger);
+      return [fromSubagent && l?.ok && l.returned.includes('"listed":3'), { fromSubagent, returned: l?.returned }];
+    },
+  },
+  {
     // Through an SDK host that answers permission prompts as a user would, with no
     // --allow-all-tools: each inner call raises its own request carrying the run_code call id,
     // and a rejected write throws inside the script (#10, README parity claim).

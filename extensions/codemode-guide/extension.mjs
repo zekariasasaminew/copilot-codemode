@@ -4,6 +4,13 @@ import { createRequire as __cr } from 'node:module'; const require = __cr(import
 import { appendFileSync, mkdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+
+// src/inner-call-id.mjs
+var SEPARATOR = "/";
+var LEGACY_PREFIX = "direct-";
+var isInnerCallId = (toolCallId) => toolCallId.includes(SEPARATOR) || toolCallId.startsWith(LEGACY_PREFIX);
+
+// src/guide.mjs
 var sdk;
 try {
   sdk = await import("@microsoft/copilot-sdk/extension");
@@ -38,7 +45,6 @@ var turnOf = (input) => {
   if (!turns.has(key)) turns.set(key, { counts: /* @__PURE__ */ new Map(), total: 0, nudged: false });
   return turns.get(key);
 };
-var isInnerCall = (toolCallId) => toolCallId.includes("/") || toolCallId.startsWith("direct-");
 var hooks = {
   onUserPromptSubmitted: async (input) => {
     turns.delete(input.agentId ?? "root");
@@ -48,7 +54,7 @@ var hooks = {
     return { additionalContext: INTRO };
   },
   onPreToolUse: async (input) => {
-    if (OFF || isInnerCall(String(input.toolCallId ?? ""))) return;
+    if (OFF || isInnerCallId(String(input.toolCallId ?? ""))) return;
     const fn = await isMcp(input.toolName);
     if (!fn) return;
     const turn = turnOf(input);

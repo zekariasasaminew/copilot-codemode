@@ -7,7 +7,7 @@ import * as nodeModule from 'node:module';
 import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createAgentScopes, SUBAGENT_ENDED, SUBAGENT_SELECTED, UnknownAgent } from './agents.mjs';
+import { createAgentScopes } from './agents.mjs';
 import { createCatalog } from './catalog.mjs';
 import { readConfig } from './config.mjs';
 import { createLedger } from './ledger.mjs';
@@ -29,13 +29,16 @@ const log = createLog(config.files.log);
 let session;
 const catalog = createCatalog({ currentTools: async () => (await session.rpc.tools.getCurrentMetadata())?.tools, log });
 const scopes = createAgentScopes();
-// Copilot starts this extension on the first run_code call, so a subagent making that call was
-// selected before the extension listened: its tool list is then read from the session history.
-async function toolsFor(agentId) {
-  const fns = await catalog.load();
-  if (agentId !== undefined && !scopes.knows(agentId)) scopes.replay(await session.getEvents());
-  return scopes.scope(fns, agentId);
-}
+// Copilot starts this extension on the first run_code call, often from a subagent that started
+// before the extension listened, so the session history is replayed once after joining.
+let historyReplayed;
+const historyRead = new Promise((resolve) => {
+  historyReplayed = resolve;
+});
+const toolsFor = async (agentId) => {
+  await historyRead;
+  return scopes.scope(await catalog.load(), agentId);
+};
 const shapes = createShapeStore(config.files.shapes);
 const sandbox = createSandbox({
   toolsFor,
@@ -48,11 +51,14 @@ const sandbox = createSandbox({
 
 // search_functions for the calling agent, refused for an unknown subagent as run_code is.
 async function searchFor(args, invocation) {
-  try {
-    return searchFunctions(await toolsFor(invocation?.agentId), shapes, args ?? {});
-  } catch (err) {
-    if (err instanceof UnknownAgent) return toolFailure(err.message, err.message);
-    throw err;
+  const scope = await toolsFor(invocation?.agentId);
+  switch (scope.kind) {
+    case 'allowed':
+      return searchFunctions(scope.fns, shapes, args ?? {});
+    case 'unknown-agent':
+      return toolFailure(scope.message, scope.message);
+    default:
+      throw new Error(`Unknown agent scope: ${scope.kind}`);
   }
 }
 
@@ -69,11 +75,13 @@ const handlers = {
 session = await sdk.joinSession({
   tools: manifest.tools.map((t) => ({ ...t, handler: handlers[t.name] })),
 });
-session.on(SUBAGENT_SELECTED, scopes.observe);
-for (const type of SUBAGENT_ENDED) {
-  session.on(type, (event) => {
-    scopes.observe(event);
-    sandbox.forget(event.agentId);
-  });
-}
+for (const type of scopes.events) session.on(type, scopes.observe);
+session.on('subagent.completed', (event) => sandbox.forget(event.agentId));
+session.on('subagent.failed', (event) => sandbox.forget(event.agentId));
+// A history that cannot be read leaves only the live events: unknown subagents stay refused.
+Promise.resolve()
+  .then(() => session.getEvents())
+  .then(scopes.replay)
+  .catch((err) => log('session history unreadable', err.message))
+  .finally(historyReplayed);
 log('joined', { node: process.version, strip: typeof nodeModule.stripTypeScriptTypes, session: session.sessionId });

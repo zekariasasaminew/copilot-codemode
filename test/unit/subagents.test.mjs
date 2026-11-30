@@ -8,6 +8,8 @@ const listItems = tool({ server: 'probe', name: 'list_items', run: () => success
 const writeItem = tool({ server: 'probe', name: 'write_item', run: () => success({ ok: true }) });
 const view = tool({ name: 'view', run: () => success('file text') });
 const grep = tool({ name: 'grep', run: () => success('match') });
+// A built-in tool whose result is its own name.
+const builtinTool = (name) => tool({ name, run: () => success(name) });
 const TRY_WRITE = 'try { return await probe.write_item({ id: 9 }); } catch (e) { return e.message; }';
 const UNKNOWN_AGENT = 'run_code does not know which tools subagent agent-9 may use, so it will not run.';
 
@@ -92,6 +94,61 @@ describe('run_code in a subagent', () => {
 
     assert.equal(out.error, 'run_code does not know which tools subagent agent-1 may use, so it will not run.');
   });
+});
+
+describe('run_code in a built-in subagent', () => {
+  const started = (agentType) => ({ type: 'subagent.started', agentId: AGENT, data: { agentType, agentName: agentType } });
+
+  it('should run every tool for a general-purpose subagent, which Copilot never selects', async () => {
+    const ext = await loadExtension({ tools: [listItems, writeItem] });
+    ext.emit(started('general-purpose'));
+
+    const out = await ext.runCode(TRY_WRITE, { agentId: AGENT });
+
+    assert.deepEqual(out.result, { ok: true });
+  });
+
+  it('should run every tool for a task subagent, which Copilot never selects', async () => {
+    const ext = await loadExtension({ tools: [listItems, writeItem] });
+    ext.emit(started('task'));
+
+    const out = await ext.runCode(TRY_WRITE, { agentId: AGENT });
+
+    assert.deepEqual(out.result, { ok: true });
+  });
+
+  it('should refuse a started subagent of another type until Copilot selects its tools', async () => {
+    const ext = await loadExtension({ tools: [listItems, writeItem] });
+    ext.emit(started('explore'));
+
+    const out = await ext.runCode('return 1;', { agentId: AGENT });
+
+    assert.equal(out.error, 'run_code does not know which tools subagent agent-1 may use, so it will not run.');
+  });
+});
+
+describe('custom agent tool aliases', () => {
+  // Each row lists one alias and a built-in tool it must allow inside run_code.
+  const ROWS = [
+    { alias: 'Bash', call: 'powershell' },
+    { alias: 'shell', call: 'bash' },
+    { alias: 'Write', call: 'create' },
+    { alias: 'MultiEdit', call: 'edit' },
+    { alias: 'Grep', call: 'glob' },
+    { alias: 'NotebookRead', call: 'view' },
+    { alias: 'WebFetch', call: 'web_fetch' },
+  ];
+  const builtins = ['powershell', 'bash', 'create', 'edit', 'glob', 'view', 'web_fetch'].map(builtinTool);
+
+  for (const { alias, call } of ROWS) {
+    it(`should let an agent listing ${alias} call builtin.${call}`, async () => {
+      const ext = await withSubagent(['run_code', alias], { tools: builtins });
+
+      const out = await ext.runCode(`return await builtin.${call}({});`, { agentId: AGENT });
+
+      assert.equal(out.result, call);
+    });
+  }
 });
 
 describe('run_code in a subagent selected before the extension started', () => {

@@ -19,12 +19,10 @@ function findCliDir() {
   return dir;
 }
 
-export async function runSdkHost({ home, cwd, prompt, model, env = {}, decide, timeoutMs = 300_000 }) {
+// Starts a client, runs the prompt, and records every permission request and session event.
+async function converse({ home, cwd, prompt, model, env, decide, timeoutMs, approvals, events }) {
   const cliDir = findCliDir();
   const { CopilotClient, RuntimeConnection } = await import(pathToFileURL(path.join(cliDir, 'copilot-sdk', 'index.js')).href);
-  const approvals = [];
-  const events = [];
-  const started = Date.now();
   const onRequest = async (request) => {
     const decision = decide(request);
     approvals.push({ kind: request.kind, toolName: request.toolName ?? null, toolCallId: request.toolCallId ?? null, decision });
@@ -42,5 +40,18 @@ export async function runSdkHost({ home, cwd, prompt, model, env = {}, decide, t
   } finally {
     await client.stop();
   }
-  return { code: 0, ms: Date.now() - started, stderr: '', events, approvals, ...summarize(events, null) };
+}
+
+// Like runCopilot, never throws: a failed run comes back with code 1 and the error in stderr.
+export async function runSdkHost({ home, cwd, prompt, model, env = {}, decide, timeoutMs = 300_000 }) {
+  const approvals = [];
+  const events = [];
+  const started = Date.now();
+  let failure;
+  try {
+    await converse({ home, cwd, prompt, model, env, decide, timeoutMs, approvals, events });
+  } catch (err) {
+    failure = err;
+  }
+  return { code: failure ? 1 : 0, ms: Date.now() - started, stderr: failure?.message ?? '', events, approvals, ...summarize(events, null) };
 }

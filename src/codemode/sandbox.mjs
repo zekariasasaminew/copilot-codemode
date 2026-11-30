@@ -3,7 +3,6 @@
 // appends each run to the ledger.
 import variant from '@jitl/quickjs-singlefile-mjs-release-sync';
 import { newQuickJSWASMModuleFromVariant } from 'quickjs-emscripten-core';
-import { UnknownAgent } from './agents.mjs';
 import { createInvoker } from './invoke.mjs';
 import { normalizeCode, toJs } from './normalize.mjs';
 import { evaluate } from './quickjs-run.mjs';
@@ -42,7 +41,8 @@ function spentReason(module, teardownError, limits) {
   return wasmBytes > limits.memoryBytes ? { wasmBytes } : undefined;
 }
 
-// `toolsFor(agentId)` returns the catalog functions an agent may call, or throws UnknownAgent.
+// `toolsFor(agentId)` resolves to { kind: 'allowed', fns } with the catalog functions an agent
+// may call, or { kind: 'unknown-agent', message }.
 export function createSandbox({ toolsFor, shapes, execute, record, limits, log }) {
   let quickjs = newQuickJSWASMModuleFromVariant(variant);
   const carriedByAgent = new Map();
@@ -84,13 +84,18 @@ export function createSandbox({ toolsFor, shapes, execute, record, limits, log }
   }
 
   async function runScript(code, { run, controller, endAtDeadline }) {
-    let fns;
-    try {
-      fns = await toolsFor(run.agentId);
-    } catch (err) {
-      if (err instanceof UnknownAgent) return fail(err.message, run);
-      throw err;
+    const scope = await toolsFor(run.agentId);
+    switch (scope.kind) {
+      case 'allowed':
+        return runWithTools(code, scope.fns, { run, controller, endAtDeadline });
+      case 'unknown-agent':
+        return fail(scope.message, run);
+      default:
+        throw new Error(`Unknown agent scope: ${scope.kind}`);
     }
+  }
+
+  async function runWithTools(code, fns, { run, controller, endAtDeadline }) {
     let js;
     try {
       js = toJs(normalizeCode(code));

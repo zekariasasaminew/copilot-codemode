@@ -1,6 +1,7 @@
 // Host side of one run's tool calls: lookup, call budget, concurrency, per-call timeout,
 // and the trace entry the ledger records for each call. When the run's `signal` aborts,
 // calls still waiting for a slot are cancelled and never sent.
+import { innerCallId } from '../inner-call-id.mjs';
 import { CALL_STATUS } from './call-status.mjs';
 import { namespacesOf, qualifiedName } from './catalog.mjs';
 import { oneLine } from './text.mjs';
@@ -83,13 +84,13 @@ export function createInvoker({ fns, trace, execute, shapes, limits, log, signal
   const limiter = createLimiter(limits.concurrency, signal);
   // Inner call n of run_code call X has the id X/n, so hooks, permission prompts and the
   // ledger can tie it to the script that made it.
-  const innerCallId = (n) => (callId === undefined ? undefined : `${callId}/${n}`);
+  const idOfCall = (n) => (callId === undefined ? undefined : innerCallId(callId, n));
   return async function invoke(ns, fn, args) {
     if (signal.aborted) throw signal.reason;
     // `ns` is empty when the script used callTool(name).
     const entry = ns ? findByQualifiedName(fns, ns, fn) : findByToolName(fns, fn);
     if (trace.length >= limits.maxCalls) throw new Error(`Call budget exhausted (${limits.maxCalls} calls per run)`);
-    const t = { fn: qualifiedName(entry), toolCallId: innerCallId(trace.length + 1), method: args?.method, ms: 0, chars: 0, ok: false, type: CALL_STATUS.queued };
+    const t = { fn: qualifiedName(entry), toolCallId: idOfCall(trace.length + 1), method: args?.method, ms: 0, chars: 0, ok: false, type: CALL_STATUS.queued };
     trace.push(t);
     await limiter.acquire({ onCancel: () => (t.type = CALL_STATUS.cancelled) });
     const t0 = Date.now();

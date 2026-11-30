@@ -4,6 +4,7 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isInnerCallId } from './inner-call-id.mjs';
 
 let sdk;
 try {
@@ -48,10 +49,6 @@ const turnOf = (input) => {
   return turns.get(key);
 };
 
-// Calls made from inside run_code: their id is <run_code call id>/<n>, or direct-<tool> on
-// runtimes before code mode passed its own ids.
-const isInnerCall = (toolCallId) => toolCallId.includes('/') || toolCallId.startsWith('direct-');
-
 const hooks = {
   onUserPromptSubmitted: async (input) => {
     turns.delete(input.agentId ?? 'root');
@@ -61,7 +58,8 @@ const hooks = {
     return { additionalContext: INTRO };
   },
   onPreToolUse: async (input) => {
-    if (OFF || isInnerCall(String(input.toolCallId ?? ''))) return;
+    // Calls made from inside run_code are already batched.
+    if (OFF || isInnerCallId(String(input.toolCallId ?? ''))) return;
     const fn = await isMcp(input.toolName);
     if (!fn) return;
     const turn = turnOf(input);
