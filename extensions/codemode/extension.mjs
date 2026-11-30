@@ -3694,15 +3694,21 @@ function allowedBy(list) {
   const listed = (name) => entries.has(name.toLowerCase());
   return (f) => listed("*") || listed(f.name) || f.server !== void 0 && (listed(`${f.server}/${f.tool}`) || listed(`${f.server}/*`));
 }
+var SUBAGENT_SELECTED = "subagent.selected";
+var SUBAGENT_ENDED = ["subagent.completed", "subagent.failed"];
 function createAgentScopes() {
   const lists = /* @__PURE__ */ new Map();
+  function observe(event) {
+    if (!event.agentId) return;
+    if (event.type === SUBAGENT_SELECTED) lists.set(event.agentId, event.data?.tools ?? null);
+    if (SUBAGENT_ENDED.includes(event.type)) lists.delete(event.agentId);
+  }
   return {
-    selected(event) {
-      if (event.agentId) lists.set(event.agentId, event.data?.tools ?? null);
-    },
-    ended(event) {
-      lists.delete(event.agentId);
-    },
+    observe,
+    knows: (agentId) => lists.has(agentId),
+    // Rebuilds the lists from the session history, for subagents selected before this
+    // extension listened.
+    replay: (events) => events.forEach(observe),
     // The catalog functions `agentId` may call; the whole catalog for the main agent.
     scope(fns, agentId) {
       if (agentId === void 0) return fns;
@@ -4446,7 +4452,11 @@ var log = createLog(config.files.log);
 var session;
 var catalog = createCatalog({ currentTools: async () => (await session.rpc.tools.getCurrentMetadata())?.tools, log });
 var scopes = createAgentScopes();
-var toolsFor = async (agentId) => scopes.scope(await catalog.load(), agentId);
+async function toolsFor(agentId) {
+  const fns = await catalog.load();
+  if (agentId !== void 0 && !scopes.knows(agentId)) scopes.replay(await session.getEvents());
+  return scopes.scope(fns, agentId);
+}
 var shapes = createShapeStore(config.files.shapes);
 var sandbox = createSandbox({
   toolsFor,
@@ -4472,10 +4482,10 @@ var handlers = {
 session = await sdk.joinSession({
   tools: manifest.tools.map((t) => ({ ...t, handler: handlers[t.name] }))
 });
-session.on("subagent.selected", scopes.selected);
-for (const type of ["subagent.completed", "subagent.failed"]) {
+session.on(SUBAGENT_SELECTED, scopes.observe);
+for (const type of SUBAGENT_ENDED) {
   session.on(type, (event) => {
-    scopes.ended(event);
+    scopes.observe(event);
     sandbox.forget(event.agentId);
   });
 }

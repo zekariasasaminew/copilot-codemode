@@ -94,6 +94,28 @@ describe('run_code in a subagent', () => {
   });
 });
 
+describe('run_code in a subagent selected before the extension started', () => {
+  // Copilot starts the extension on the first run_code call, so a subagent making that call
+  // was selected before the extension could listen.
+  const selected = { type: 'subagent.selected', agentId: AGENT, data: { agentName: 'readonly', agentDisplayName: 'readonly', tools: ['run_code', 'probe/list_items'] } };
+
+  it('should take the subagent tool list from the session history', async () => {
+    const ext = await loadExtension({ tools: [listItems, writeItem], history: [selected] });
+
+    const out = await ext.runCode(TRY_WRITE, { agentId: AGENT });
+
+    assert.equal(out.result, 'Unknown function probe.write_item. probe has: list_items');
+  });
+
+  it('should refuse a subagent that completed before the extension started', async () => {
+    const ext = await loadExtension({ tools: [listItems, writeItem], history: [selected, { type: 'subagent.completed', agentId: AGENT, data: {} }] });
+
+    const out = await ext.runCode('return 1;', { agentId: AGENT });
+
+    assert.equal(out.error, 'run_code does not know which tools subagent agent-1 may use, so it will not run.');
+  });
+});
+
 describe('search_functions in a subagent', () => {
   it('should list only the subagent tools', async () => {
     const ext = await withSubagent(['search_functions', 'probe/list_items']);

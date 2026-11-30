@@ -7,7 +7,7 @@ import * as nodeModule from 'node:module';
 import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createAgentScopes, UnknownAgent } from './agents.mjs';
+import { createAgentScopes, SUBAGENT_ENDED, SUBAGENT_SELECTED, UnknownAgent } from './agents.mjs';
 import { createCatalog } from './catalog.mjs';
 import { readConfig } from './config.mjs';
 import { createLedger } from './ledger.mjs';
@@ -29,7 +29,13 @@ const log = createLog(config.files.log);
 let session;
 const catalog = createCatalog({ currentTools: async () => (await session.rpc.tools.getCurrentMetadata())?.tools, log });
 const scopes = createAgentScopes();
-const toolsFor = async (agentId) => scopes.scope(await catalog.load(), agentId);
+// Copilot starts this extension on the first run_code call, so a subagent making that call was
+// selected before the extension listened: its tool list is then read from the session history.
+async function toolsFor(agentId) {
+  const fns = await catalog.load();
+  if (agentId !== undefined && !scopes.knows(agentId)) scopes.replay(await session.getEvents());
+  return scopes.scope(fns, agentId);
+}
 const shapes = createShapeStore(config.files.shapes);
 const sandbox = createSandbox({
   toolsFor,
@@ -63,10 +69,10 @@ const handlers = {
 session = await sdk.joinSession({
   tools: manifest.tools.map((t) => ({ ...t, handler: handlers[t.name] })),
 });
-session.on('subagent.selected', scopes.selected);
-for (const type of ['subagent.completed', 'subagent.failed']) {
+session.on(SUBAGENT_SELECTED, scopes.observe);
+for (const type of SUBAGENT_ENDED) {
   session.on(type, (event) => {
-    scopes.ended(event);
+    scopes.observe(event);
     sandbox.forget(event.agentId);
   });
 }

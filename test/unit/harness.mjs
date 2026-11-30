@@ -43,8 +43,9 @@ export const tool = ({ server, name, run = () => success(null), description = ''
 
 // The session object the extension sees, plus `calls`: every execute request it made, with
 // the time it started, and `emit`, which delivers a session event to the extension's
-// listeners. `metadataDelayMs` delays each read of the tool list.
-function createFakeSession({ tools, sessionId, metadataDelayMs }) {
+// listeners and adds it to the history getEvents() returns. `metadataDelayMs` delays each
+// read of the tool list; `history` holds events from before the extension joined.
+function createFakeSession({ tools, sessionId, metadataDelayMs, history }) {
   const byName = new Map(tools.map((t) => [t.fullName, t]));
   const calls = [];
   async function execute(request) {
@@ -63,8 +64,13 @@ function createFakeSession({ tools, sessionId, metadataDelayMs }) {
     listeners.push(listener);
     return () => listeners.splice(listeners.indexOf(listener), 1);
   };
-  const emit = (event) => listeners.filter((l) => l.type === event.type).forEach((l) => l.handler(event));
-  const session = { sessionId, rpc: { tools: { getCurrentMetadata, execute } }, on };
+  const events = [...history];
+  const emit = (event) => {
+    events.push(event);
+    listeners.filter((l) => l.type === event.type).forEach((l) => l.handler(event));
+  };
+  const getEvents = async () => [...events];
+  const session = { sessionId, rpc: { tools: { getCurrentMetadata, execute } }, on, getEvents };
   return { session, calls, emit };
 }
 
@@ -93,10 +99,10 @@ const oneAtATime = serialize((load) => load());
 
 // Imports a fresh copy of one shipped bundle under a fake session. `env` sets CODEMODE_*
 // variables for this load.
-async function loadBundle(outfile, { tools, env, metadataDelayMs }) {
+async function loadBundle(outfile, { tools, env, metadataDelayMs, history = [] }) {
   const load = ++loads;
   const dataDir = tempDataDir();
-  const host = createFakeSession({ tools, sessionId: `unit-session-${load}`, metadataDelayMs });
+  const host = createFakeSession({ tools, sessionId: `unit-session-${load}`, metadataDelayMs, history });
   let joined;
   await oneAtATime(() => {
     queueSession((config) => {
@@ -108,8 +114,8 @@ async function loadBundle(outfile, { tools, env, metadataDelayMs }) {
   return { host, joined, dataDir };
 }
 
-export async function loadExtension({ tools = [], env = {}, metadataDelayMs = 0 } = {}) {
-  const { host, joined, dataDir } = await loadBundle(BUNDLES.codemode.outfile, { tools, env, metadataDelayMs });
+export async function loadExtension({ tools = [], env = {}, metadataDelayMs = 0, history = [] } = {}) {
+  const { host, joined, dataDir } = await loadBundle(BUNDLES.codemode.outfile, { tools, env, metadataDelayMs, history });
   const handlers = new Map(joined.tools.map((t) => [t.name, t.handler]));
   let toolCalls = 0;
   // Each call gets the id call-<n>; `signal` and `agentId` are passed in the invocation.

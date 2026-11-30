@@ -17,15 +17,25 @@ function allowedBy(list) {
   return (f) => listed('*') || listed(f.name) || (f.server !== undefined && (listed(`${f.server}/${f.tool}`) || listed(`${f.server}/*`)));
 }
 
+export const SUBAGENT_SELECTED = 'subagent.selected';
+export const SUBAGENT_ENDED = ['subagent.completed', 'subagent.failed'];
+
 export function createAgentScopes() {
   const lists = new Map();
+
+  // Applies one session event: a selected subagent's list, or the end of a subagent.
+  function observe(event) {
+    if (!event.agentId) return;
+    if (event.type === SUBAGENT_SELECTED) lists.set(event.agentId, event.data?.tools ?? null);
+    if (SUBAGENT_ENDED.includes(event.type)) lists.delete(event.agentId);
+  }
+
   return {
-    selected(event) {
-      if (event.agentId) lists.set(event.agentId, event.data?.tools ?? null);
-    },
-    ended(event) {
-      lists.delete(event.agentId);
-    },
+    observe,
+    knows: (agentId) => lists.has(agentId),
+    // Rebuilds the lists from the session history, for subagents selected before this
+    // extension listened.
+    replay: (events) => events.forEach(observe),
     // The catalog functions `agentId` may call; the whole catalog for the main agent.
     scope(fns, agentId) {
       if (agentId === undefined) return fns;
