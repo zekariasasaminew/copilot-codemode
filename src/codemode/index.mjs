@@ -42,7 +42,7 @@ const sandbox = createSandbox({
 // call it makes goes through Copilot's permission rules, prompts and hooks.
 const manifest = JSON.parse(readFileSync(path.join(here, 'extension.json'), 'utf8'));
 const handlers = {
-  run_code: (args) => sandbox.runCode(args ?? {}),
+  run_code: (args, invocation) => sandbox.runCode(args ?? {}, invocation),
   search_functions: async (args) => searchFunctions(await catalog.load(), shapes, args ?? {}),
 };
 
