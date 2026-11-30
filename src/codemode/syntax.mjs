@@ -1,4 +1,5 @@
-// Names as they appear in the sandbox and in the TypeScript declarations shown to the model.
+// TypeScript and JavaScript syntax as it appears in the sandbox and in the declarations
+// shown to the model.
 const RESERVED = new Set(['break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete', 'do', 'else', 'export', 'extends', 'finally', 'for', 'function', 'if', 'import', 'in', 'instanceof', 'new', 'return', 'super', 'switch', 'this', 'throw', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield', 'let', 'static', 'enum', 'await', 'implements', 'package', 'protected', 'interface', 'private', 'public']);
 const SAFE_KEY = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
@@ -9,3 +10,5 @@ export const ident = (s) => {
 };
 
 export const propertyKey = (k) => (SAFE_KEY.test(k) ? k : JSON.stringify(k));
+
+export const arrayType = (inner) => (/[|&]/.test(inner) ? `(${inner})[]` : `${inner}[]`);

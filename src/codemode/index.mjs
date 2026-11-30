@@ -9,10 +9,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCatalog } from './catalog.mjs';
 import { readConfig } from './config.mjs';
-import { searchFunctions } from './declarations.mjs';
 import { createLedger } from './ledger.mjs';
 import { createLog } from './log.mjs';
 import { createSandbox } from './sandbox.mjs';
+import { searchFunctions } from './search.mjs';
 import { createShapeStore } from './shapes.mjs';
 
 let sdk;
@@ -35,7 +35,7 @@ const sandbox = createSandbox({
   catalog,
   shapes,
   execute: (request) => session.rpc.tools.execute(request),
-  record: createLedger({ file: config.files.ledger, sessionId: () => session?.sessionId }),
+  record: createLedger({ file: config.files.ledger, currentSessionId: () => session?.sessionId }),
   limits: config.limits,
   log,
 });

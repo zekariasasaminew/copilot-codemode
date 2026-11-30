@@ -1,18 +1,17 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { propertyKey } from './identifiers.mjs';
+import { arrayType, propertyKey } from './syntax.mjs';
+
+const MAX_SHAPE_KEYS = 24;
+const MAX_SHAPE_DEPTH = 2;
 
 export function shapeOf(v, depth = 0) {
   if (v === null) return 'null';
-  if (Array.isArray(v)) {
-    if (!v.length) return 'unknown[]';
-    const inner = shapeOf(v[0], depth);
-    return /[|&]/.test(inner) ? `(${inner})[]` : `${inner}[]`;
-  }
+  if (Array.isArray(v)) return v.length ? arrayType(shapeOf(v[0], depth)) : 'unknown[]';
   if (typeof v === 'object') {
-    if (depth >= 2) return 'object';
+    if (depth >= MAX_SHAPE_DEPTH) return 'object';
     const keys = Object.keys(v);
-    const parts = keys.slice(0, 24).map((k) => `${propertyKey(k)}: ${shapeOf(v[k], depth + 1)}`);
-    return `{ ${parts.join('; ')}${keys.length > 24 ? '; …' : ''} }`;
+    const parts = keys.slice(0, MAX_SHAPE_KEYS).map((k) => `${propertyKey(k)}: ${shapeOf(v[k], depth + 1)}`);
+    return `{ ${parts.join('; ')}${keys.length > MAX_SHAPE_KEYS ? '; …' : ''} }`;
   }
   return typeof v;
 }

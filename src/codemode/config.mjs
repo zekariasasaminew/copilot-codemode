@@ -20,6 +20,7 @@ export function readConfig(env) {
       logChars: 4_000,
       carryChars: 2_000_000,
       memoryBytes: 256 * 2 ** 20,
+      stackBytes: 2 ** 20,
     },
   };
 }

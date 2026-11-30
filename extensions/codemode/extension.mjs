@@ -3684,7 +3684,7 @@ import { mkdirSync, readFileSync as readFileSync3 } from "node:fs";
 import path3 from "node:path";
 import { fileURLToPath } from "node:url";
 
-// src/codemode/identifiers.mjs
+// src/codemode/syntax.mjs
 var RESERVED = /* @__PURE__ */ new Set(["break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export", "extends", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "return", "super", "switch", "this", "throw", "try", "typeof", "var", "void", "while", "with", "yield", "let", "static", "enum", "await", "implements", "package", "protected", "interface", "private", "public"]);
 var SAFE_KEY = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 var ident = (s) => {
@@ -3693,13 +3693,10 @@ var ident = (s) => {
   return RESERVED.has(id) ? `${id}_` : id;
 };
 var propertyKey = (k) => SAFE_KEY.test(k) ? k : JSON.stringify(k);
+var arrayType = (inner) => /[|&]/.test(inner) ? `(${inner})[]` : `${inner}[]`;
 
-// src/codemode/util.mjs
+// src/codemode/timing.mjs
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-var oneLine = (s, max) => {
-  const t = String(s ?? "").replace(/\s+/g, " ").trim();
-  return t.length > max ? `${t.slice(0, max - 1)}\u2026` : t;
-};
 
 // src/codemode/catalog.mjs
 var SELF = /* @__PURE__ */ new Set(["run_code", "search_functions"]);
@@ -3707,6 +3704,8 @@ var BUILTINS = /* @__PURE__ */ new Set(["view", "grep", "glob", "powershell", "b
 var CACHE_MS = 15e3;
 var READY_ATTEMPTS = 40;
 var READY_DELAY_MS = 250;
+var qualifiedName = ({ ns, fn }) => `${ns}.${fn}`;
+var namespacesOf = (fns) => [...new Set([...fns.values()].map((f) => f.ns))];
 function placeOf(tool) {
   if (SELF.has(tool.name)) return null;
   if (tool.mcpServerName) return { ns: ident(tool.mcpServerName), fn: ident(tool.mcpToolName ?? tool.name) };
@@ -3730,7 +3729,7 @@ function createCatalog({ currentTools, log: log2 }) {
     for (const t of tools ?? []) {
       const place = placeOf(t);
       if (!place) continue;
-      fns.set(`${place.ns}.${place.fn}`, { ...place, name: t.name, description: t.description ?? "", schema: t.input_schema ?? { type: "object" }, deferred: !!t.deferLoading });
+      fns.set(qualifiedName(place), { ...place, name: t.name, description: t.description ?? "", schema: t.input_schema ?? { type: "object" }, deferred: !!t.deferLoading });
     }
     cache = { fns, at: Date.now() };
     log2("catalog", { tools: tools?.length ?? 0, exposed: fns.size, deferred: [...fns.values()].filter((f) => f.deferred).length });
@@ -3759,98 +3758,20 @@ function readConfig(env) {
       returnChars: Number(env.CODEMODE_RETURN_CHARS) || 24e3,
       logChars: 4e3,
       carryChars: 2e6,
-      memoryBytes: 256 * 2 ** 20
+      memoryBytes: 256 * 2 ** 20,
+      stackBytes: 2 ** 20
     }
   };
 }
 
-// src/codemode/declarations.mjs
-function objectType(schema, depth) {
-  const props = schema.properties ?? {};
-  const keys = Object.keys(props);
-  if (!keys.length) return "Record<string, unknown>";
-  const required = new Set(schema.required ?? []);
-  const pad = "  ".repeat(depth);
-  const lines = keys.map((k) => {
-    const p = props[k] ?? {};
-    const notes = [p.description && oneLine(p.description, 300), p.default !== void 0 && `default ${JSON.stringify(p.default)}`].filter(Boolean).join("; ");
-    return `${notes ? `${pad}/** ${notes} */
-` : ""}${pad}${propertyKey(k)}${required.has(k) ? "" : "?"}: ${tsType(p, depth + 1)};`;
-  });
-  return `{
-${lines.join("\n")}
-${"  ".repeat(depth - 1)}}`;
-}
-function tsType(schema, depth) {
-  if (!schema || typeof schema !== "object") return "unknown";
-  if (schema.enum) return schema.enum.map((v) => JSON.stringify(v)).join(" | ");
-  if (schema.const !== void 0) return JSON.stringify(schema.const);
-  const union = schema.anyOf ?? schema.oneOf;
-  if (union) return union.map((s) => tsType(s, depth)).join(" | ");
-  if (Array.isArray(schema.type)) return schema.type.map((t) => tsType({ ...schema, type: t }, depth)).join(" | ");
-  switch (schema.type) {
-    case "string":
-      return "string";
-    case "number":
-    case "integer":
-      return "number";
-    case "boolean":
-      return "boolean";
-    case "null":
-      return "null";
-    case "array": {
-      const inner = tsType(schema.items, depth);
-      return /[|&]/.test(inner) ? `(${inner})[]` : `${inner}[]`;
-    }
-    default:
-      return objectType(schema, depth);
-  }
-}
-function declaration(f, learned) {
-  const key = `${f.ns}.${f.fn}`;
-  const returns = learned.returns ?? "unknown";
-  const methodNotes = learned.byMethod.map(({ method, shape }) => ` * returns when method=${method}: ${shape}`).join("\n");
-  const doc = `/**
- * ${oneLine(f.description, 400)}${methodNotes ? `
-${methodNotes}` : ""}${returns === "unknown" && !learned.byMethod.length ? "\n * Return shape not learned yet: inspect a small sample first." : ""}
- */`;
-  return `${doc}
-${key}(input: ${tsType(f.schema, 1)}): Promise<${returns}>;`;
-}
-var words = (s) => String(s ?? "").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1);
-function namespaceHeader(fns) {
-  const counts = {};
-  for (const f of fns) counts[f.ns] = (counts[f.ns] ?? 0) + 1;
-  return `// Namespaces: ${Object.entries(counts).map(([ns, n]) => `${ns} (${n})`).join(", ")}`;
-}
-function relevance(f, queryWords) {
-  const name = new Set(words(`${f.ns} ${f.fn}`));
-  const desc = new Set(words(f.description));
-  const params = new Set(words(Object.keys(f.schema?.properties ?? {}).join(" ")));
-  return queryWords.reduce((s, w) => s + (name.has(w) ? 3 : 0) + (desc.has(w) ? 1 : 0) + (params.has(w) ? 0.5 : 0), 0);
-}
-function searchFunctions(catalogFns, shapes2, { query = "", limit = 6 } = {}) {
-  const fns = [...catalogFns.values()];
-  const header = namespaceHeader(fns);
-  const q = words(query);
-  if (!q.length) return `${header}
-// Pass a query such as "list pull requests" to get signatures.`;
-  const matches = fns.map((f) => ({ f, score: relevance(f, q) })).filter((x) => x.score > 0).sort((a, b) => b.score - a.score).slice(0, Math.min(Math.max(Number(limit) || 6, 1), 20));
-  if (!matches.length) return `${header}
-// No match for "${query}". Try other words.`;
-  return `${header}
-
-${matches.map(({ f }) => declaration(f, shapes2.of(`${f.ns}.${f.fn}`))).join("\n\n")}`;
-}
-
 // src/codemode/ledger.mjs
 import { appendFileSync } from "node:fs";
-function createLedger({ file, sessionId }) {
+function createLedger({ file, currentSessionId }) {
   return function record({ ok, started, trace, returnedChars, error, returned }) {
     const keptChars = trace.reduce((n, t) => n + t.chars, 0);
     appendFileSync(
       file,
-      `${JSON.stringify({ at: new Date(started).toISOString(), session: sessionId(), ok, ms: Date.now() - started, calls: trace.length, keptChars, returnedChars, error, returned: returned?.slice(0, 4e3), trace })}
+      `${JSON.stringify({ at: new Date(started).toISOString(), session: currentSessionId(), ok, ms: Date.now() - started, calls: trace.length, keptChars, returnedChars, error, returned: returned?.slice(0, 4e3), trace })}
 `
     );
   };
@@ -3883,7 +3804,13 @@ function shouldInterruptAfterDeadline(deadline) {
   };
 }
 
-// src/codemode/spill.mjs
+// src/codemode/text.mjs
+var oneLine = (s, max) => {
+  const t = String(s ?? "").replace(/\s+/g, " ").trim();
+  return t.length > max ? `${t.slice(0, max - 1)}\u2026` : t;
+};
+
+// src/codemode/tool-result.mjs
 import { readFileSync } from "node:fs";
 import os2 from "node:os";
 import path2 from "node:path";
@@ -3920,11 +3847,11 @@ function createLimiter(concurrency) {
   };
 }
 function findFunction(fns, ns, fn) {
-  const qualified = ns ? `${ns}.${fn}` : null;
+  const qualified = ns ? qualifiedName({ ns, fn }) : null;
   const entry = qualified ? fns.get(qualified) : [...fns.values()].find((f) => f.name === fn);
   if (entry) return entry;
   const same = [...fns.values()].filter((f) => f.ns === ns).map((f) => f.fn);
-  throw new Error(`Unknown function ${qualified ?? fn}.${same.length ? ` ${ns} has: ${same.slice(0, 40).join(", ")}` : ` Namespaces: ${[...new Set([...fns.values()].map((f) => f.ns))].join(", ")}`}`);
+  throw new Error(`Unknown function ${qualified ?? fn}.${same.length ? ` ${ns} has: ${same.slice(0, 40).join(", ")}` : ` Namespaces: ${namespacesOf(fns).join(", ")}`}`);
 }
 var withTimeout = (promise, ms) => Promise.race([
   promise,
@@ -3944,7 +3871,7 @@ function createInvoker({ fns, trace, execute, shapes: shapes2, limits, log: log2
   return async function invoke(ns, fn, args) {
     const entry = findFunction(fns, ns, fn);
     if (trace.length >= limits.maxCalls) throw new Error(`Call budget exhausted (${limits.maxCalls} calls per run)`);
-    const t = { fn: `${entry.ns}.${entry.fn}`, method: args?.method, ms: 0, chars: 0, ok: false };
+    const t = { fn: qualifiedName(entry), method: args?.method, ms: 0, chars: 0, ok: false };
     trace.push(t);
     await limiter.acquire();
     const t0 = Date.now();
@@ -3990,7 +3917,7 @@ const __fmt = (a) => a.map((x) => typeof x === 'string' ? x : JSON.stringify(x))
 globalThis.console = { log: (...a) => __log(__fmt(a)), info: (...a) => __log(__fmt(a)), warn: (...a) => __log(__fmt(a)), error: (...a) => __log(__fmt(a)) };
 globalThis.callTool = async (name, input = {}) => JSON.parse(await __call('', String(name), JSON.stringify(input ?? {})));
 `;
-var namespaceSetup = (fns) => [...new Set([...fns.values()].map((f) => f.ns))].map((ns) => `globalThis[${JSON.stringify(ns)}] = __mk(${JSON.stringify(ns)});`).join("\n");
+var namespaceSetup = (fns) => namespacesOf(fns).map((ns) => `globalThis[${JSON.stringify(ns)}] = __mk(${JSON.stringify(ns)});`).join("\n");
 var wrapProgram = (js) => `(async () => { const __r = await ${js}(); return JSON.stringify({ v: __r === undefined ? null : __r, s: globalThis.state ?? {} }); })()`;
 var describeError = (e) => typeof e === "object" && e ? `${e.name ?? "Error"}: ${e.message}${e.stack ? `
 ${String(e.stack).split("\n").slice(0, 4).join("\n")}` : ""}` : String(e);
@@ -4027,70 +3954,66 @@ function bindLog(vm, logs, limit) {
   vm.setProp(vm.global, "__log", logFn);
   logFn.dispose();
 }
+function readOutcome(vm, res, limits) {
+  if (res.timeout) return { error: `Wall-clock limit of ${limits.wallMs / 1e3} s reached` };
+  if (res.error) {
+    const e = vm.dump(res.error);
+    res.error.dispose();
+    return { error: describeError(e) };
+  }
+  const out = JSON.parse(vm.getString(res.value));
+  res.value.dispose();
+  return { value: out.v, state: JSON.stringify(out.s ?? {}) };
+}
+async function runProgram(vm, runtime, { js, fns, carried, limits }) {
+  vm.unwrapResult(vm.evalCode(PRELUDE)).dispose();
+  vm.unwrapResult(vm.evalCode(`${namespaceSetup(fns)}
+globalThis.state = ${carried.state};
+globalThis.$last = ${carried.last};`)).dispose();
+  const promiseHandle = vm.unwrapResult(vm.evalCode(wrapProgram(js), "run_code.js"));
+  const settled = vm.resolvePromise(promiseHandle);
+  promiseHandle.dispose();
+  runtime.executePendingJobs();
+  const outcome = readOutcome(vm, await Promise.race([settled, sleep(limits.wallMs).then(() => ({ timeout: true }))]), limits);
+  if (outcome.state !== void 0 && outcome.state.length <= limits.carryChars) carried.state = outcome.state;
+  return outcome;
+}
+async function evaluate(QuickJS, js, { fns, invoke, run, carried, limits }) {
+  const runtime = QuickJS.newRuntime();
+  runtime.setMemoryLimit(limits.memoryBytes);
+  runtime.setMaxStackSize(limits.stackBytes);
+  runtime.setInterruptHandler(shouldInterruptAfterDeadline(run.started + limits.wallMs));
+  const vm = runtime.newContext();
+  let alive = true;
+  bindCall(vm, runtime, invoke, () => alive);
+  bindLog(vm, run.logs, limits.logChars);
+  try {
+    return await runProgram(vm, runtime, { js, fns, carried, limits });
+  } catch (err) {
+    return { error: err.message };
+  } finally {
+    alive = false;
+    vm.dispose();
+    runtime.dispose();
+  }
+}
+var logsOf = (run) => run.logs.length ? { logs: run.logs } : {};
+function successText(value, full, run, limits) {
+  let result = value;
+  let truncated;
+  if (full.length > limits.returnChars) {
+    result = `${full.slice(0, limits.returnChars)}\u2026`;
+    truncated = { totalChars: full.length, hint: "Return a narrower projection; the full value is in $last for the next run." };
+  }
+  const failed = run.trace.filter((t) => !t.ok).map((t) => `${t.fn}: ${t.type ?? "error"}`);
+  return JSON.stringify({ result, ...logsOf(run), calls: run.trace.length, ...failed.length ? { failed } : {}, ...truncated ? { truncated } : {} });
+}
+var failureText = (message, run) => JSON.stringify({ error: message, ...logsOf(run), calls: run.trace.length, completed: run.trace.filter((t) => t.ok).map((t) => t.fn).slice(0, 20) });
 function createSandbox({ catalog: catalog2, shapes: shapes2, execute, record, limits, log: log2 }) {
   const quickjs = newQuickJSWASMModuleFromVariant(src_default);
   const carried = { state: "{}", last: "null" };
-  function readOutcome(vm, res) {
-    if (res.timeout) return { error: `Wall-clock limit of ${limits.wallMs / 1e3} s reached` };
-    if (res.error) {
-      const e = vm.dump(res.error);
-      res.error.dispose();
-      return { error: describeError(e) };
-    }
-    const out = JSON.parse(vm.getString(res.value));
-    res.value.dispose();
-    const state = JSON.stringify(out.s ?? {});
-    if (state.length <= limits.carryChars) carried.state = state;
-    return { value: out.v };
-  }
-  async function runProgram(vm, runtime, js, fns) {
-    vm.unwrapResult(vm.evalCode(PRELUDE)).dispose();
-    vm.unwrapResult(vm.evalCode(`${namespaceSetup(fns)}
-globalThis.state = ${carried.state};
-globalThis.$last = ${carried.last};`)).dispose();
-    const promiseHandle = vm.unwrapResult(vm.evalCode(wrapProgram(js), "run_code.js"));
-    const settled = vm.resolvePromise(promiseHandle);
-    promiseHandle.dispose();
-    runtime.executePendingJobs();
-    const res = await Promise.race([settled, sleep(limits.wallMs).then(() => ({ timeout: true }))]);
-    return readOutcome(vm, res);
-  }
-  async function evaluate(js, { fns, invoke, run }) {
-    const QuickJS = await quickjs;
-    const runtime = QuickJS.newRuntime();
-    runtime.setMemoryLimit(limits.memoryBytes);
-    runtime.setMaxStackSize(2 ** 20);
-    runtime.setInterruptHandler(shouldInterruptAfterDeadline(run.started + limits.wallMs));
-    const vm = runtime.newContext();
-    let alive = true;
-    bindCall(vm, runtime, invoke, () => alive);
-    bindLog(vm, run.logs, limits.logChars);
-    try {
-      return await runProgram(vm, runtime, js, fns);
-    } catch (err) {
-      return { error: err.message };
-    } finally {
-      alive = false;
-      vm.dispose();
-      runtime.dispose();
-    }
-  }
-  function succeed(value, run) {
-    const full = JSON.stringify(value);
-    carried.last = full.length <= limits.carryChars ? full : "null";
-    let result = value;
-    let truncated;
-    if (full.length > limits.returnChars) {
-      result = `${full.slice(0, limits.returnChars)}\u2026`;
-      truncated = { totalChars: full.length, hint: "Return a narrower projection; the full value is in $last for the next run." };
-    }
-    const failed = run.trace.filter((t) => !t.ok).map((t) => `${t.fn}: ${t.type ?? "error"}`);
-    const text = JSON.stringify({ result, ...run.logs.length ? { logs: run.logs } : {}, calls: run.trace.length, ...failed.length ? { failed } : {}, ...truncated ? { truncated } : {} });
-    record({ ok: true, started: run.started, trace: run.trace, returnedChars: text.length, returned: text });
-    return text;
-  }
   function fail(message, run) {
-    const text = JSON.stringify({ error: message, ...run.logs.length ? { logs: run.logs } : {}, calls: run.trace.length, completed: run.trace.filter((t) => t.ok).map((t) => t.fn).slice(0, 20) });
+    const text = failureText(message, run);
     record({ ok: false, started: run.started, trace: run.trace, returnedChars: text.length, error: message, returned: text });
     return { textResultForLlm: text, resultType: "failure", error: message };
   }
@@ -4104,27 +4027,106 @@ globalThis.$last = ${carried.last};`)).dispose();
     } catch (err) {
       return fail(`Syntax error: ${err.message}`, run);
     }
-    const { value, error } = await evaluate(js, { fns, invoke, run });
+    const { value, error } = await evaluate(await quickjs, js, { fns, invoke, run, carried, limits });
     if (error) return fail(error, run);
-    return succeed(value, run);
+    const full = JSON.stringify(value);
+    carried.last = full.length <= limits.carryChars ? full : "null";
+    const text = successText(value, full, run, limits);
+    record({ ok: true, started: run.started, trace: run.trace, returnedChars: text.length, returned: text });
+    return text;
   }
   return { runCode };
 }
 
+// src/codemode/search.mjs
+function objectType(schema, depth) {
+  const props = schema.properties ?? {};
+  const keys = Object.keys(props);
+  if (!keys.length) return "Record<string, unknown>";
+  const required = new Set(schema.required ?? []);
+  const pad = "  ".repeat(depth);
+  const lines = keys.map((k) => {
+    const p = props[k] ?? {};
+    const notes = [p.description && oneLine(p.description, 300), p.default !== void 0 && `default ${JSON.stringify(p.default)}`].filter(Boolean).join("; ");
+    return `${notes ? `${pad}/** ${notes} */
+` : ""}${pad}${propertyKey(k)}${required.has(k) ? "" : "?"}: ${tsType(p, depth + 1)};`;
+  });
+  return `{
+${lines.join("\n")}
+${"  ".repeat(depth - 1)}}`;
+}
+function tsType(schema, depth) {
+  if (!schema || typeof schema !== "object") return "unknown";
+  if (schema.enum) return schema.enum.map((v) => JSON.stringify(v)).join(" | ");
+  if (schema.const !== void 0) return JSON.stringify(schema.const);
+  const union = schema.anyOf ?? schema.oneOf;
+  if (union) return union.map((s) => tsType(s, depth)).join(" | ");
+  if (Array.isArray(schema.type)) return schema.type.map((t) => tsType({ ...schema, type: t }, depth)).join(" | ");
+  switch (schema.type) {
+    case "string":
+      return "string";
+    case "number":
+    case "integer":
+      return "number";
+    case "boolean":
+      return "boolean";
+    case "null":
+      return "null";
+    case "array":
+      return arrayType(tsType(schema.items, depth));
+    default:
+      return objectType(schema, depth);
+  }
+}
+function declaration(f, learned) {
+  const key = qualifiedName(f);
+  const returns = learned.returns ?? "unknown";
+  const methodNotes = learned.byMethod.map(({ method, shape }) => ` * returns when method=${method}: ${shape}`).join("\n");
+  const doc = `/**
+ * ${oneLine(f.description, 400)}${methodNotes ? `
+${methodNotes}` : ""}${returns === "unknown" && !learned.byMethod.length ? "\n * Return shape not learned yet: inspect a small sample first." : ""}
+ */`;
+  return `${doc}
+${key}(input: ${tsType(f.schema, 1)}): Promise<${returns}>;`;
+}
+var words = (s) => String(s ?? "").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1);
+function namespaceHeader(fns) {
+  const counts = {};
+  for (const f of fns) counts[f.ns] = (counts[f.ns] ?? 0) + 1;
+  return `// Namespaces: ${Object.entries(counts).map(([ns, n]) => `${ns} (${n})`).join(", ")}`;
+}
+function relevance(f, queryWords) {
+  const name = new Set(words(`${f.ns} ${f.fn}`));
+  const desc = new Set(words(f.description));
+  const params = new Set(words(Object.keys(f.schema?.properties ?? {}).join(" ")));
+  return queryWords.reduce((s, w) => s + (name.has(w) ? 3 : 0) + (desc.has(w) ? 1 : 0) + (params.has(w) ? 0.5 : 0), 0);
+}
+function searchFunctions(catalogFns, shapes2, { query = "", limit = 6 } = {}) {
+  const fns = [...catalogFns.values()];
+  const header = namespaceHeader(fns);
+  const q = words(query);
+  if (!q.length) return `${header}
+// Pass a query such as "list pull requests" to get signatures.`;
+  const matches = fns.map((f) => ({ f, score: relevance(f, q) })).filter((x) => x.score > 0).sort((a, b) => b.score - a.score).slice(0, Math.min(Math.max(Number(limit) || 6, 1), 20));
+  if (!matches.length) return `${header}
+// No match for "${query}". Try other words.`;
+  return `${header}
+
+${matches.map(({ f }) => declaration(f, shapes2.of(qualifiedName(f)))).join("\n\n")}`;
+}
+
 // src/codemode/shapes.mjs
 import { existsSync, readFileSync as readFileSync2, writeFileSync } from "node:fs";
+var MAX_SHAPE_KEYS = 24;
+var MAX_SHAPE_DEPTH = 2;
 function shapeOf(v, depth = 0) {
   if (v === null) return "null";
-  if (Array.isArray(v)) {
-    if (!v.length) return "unknown[]";
-    const inner = shapeOf(v[0], depth);
-    return /[|&]/.test(inner) ? `(${inner})[]` : `${inner}[]`;
-  }
+  if (Array.isArray(v)) return v.length ? arrayType(shapeOf(v[0], depth)) : "unknown[]";
   if (typeof v === "object") {
-    if (depth >= 2) return "object";
+    if (depth >= MAX_SHAPE_DEPTH) return "object";
     const keys = Object.keys(v);
-    const parts = keys.slice(0, 24).map((k) => `${propertyKey(k)}: ${shapeOf(v[k], depth + 1)}`);
-    return `{ ${parts.join("; ")}${keys.length > 24 ? "; \u2026" : ""} }`;
+    const parts = keys.slice(0, MAX_SHAPE_KEYS).map((k) => `${propertyKey(k)}: ${shapeOf(v[k], depth + 1)}`);
+    return `{ ${parts.join("; ")}${keys.length > MAX_SHAPE_KEYS ? "; \u2026" : ""} }`;
   }
   return typeof v;
 }
@@ -4165,7 +4167,7 @@ var sandbox = createSandbox({
   catalog,
   shapes,
   execute: (request) => session.rpc.tools.execute(request),
-  record: createLedger({ file: config.files.ledger, sessionId: () => session?.sessionId }),
+  record: createLedger({ file: config.files.ledger, currentSessionId: () => session?.sessionId }),
   limits: config.limits,
   log
 });

@@ -6,6 +6,7 @@ import { registerHooks } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { readConfig } from '../../src/codemode/config.mjs';
 import { queueSession } from './fake-sdk.mjs';
 
 const FAKE_SDK = new URL('./fake-sdk.mjs', import.meta.url).href;
@@ -16,12 +17,11 @@ registerHooks({
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const BUNDLE = pathToFileURL(path.join(ROOT, 'extensions', 'codemode', 'extension.mjs')).href;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const tempDirs = [];
 process.on('exit', () => tempDirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
 
-export function tempDataDir() {
+function tempDataDir() {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'codemode-unit-'));
   tempDirs.push(dir);
   return dir;
@@ -31,40 +31,23 @@ export const success = (value) => ({ resultType: 'success', textResultForLlm: ty
 export const denied = (reason) => ({ resultType: 'denied', textResultForLlm: reason, error: reason });
 
 // A tool the fake session offers. With `server` it is an MCP tool named `<server>-<name>`,
-// otherwise a built-in. `run(args, request)` returns its result; `delayMs` delays it.
-export const tool = ({ server, name, run = () => success(null), description = '', schema = { type: 'object' }, delayMs = 0 }) => ({
-  fullName: server ? `${server}-${name}` : name,
-  metadata: { name: server ? `${server}-${name}` : name, mcpServerName: server, mcpToolName: server ? name : undefined, description, input_schema: schema },
-  run,
-  delayMs,
-});
+// otherwise a built-in. `run(args)` returns its result.
+export const tool = ({ server, name, run = () => success(null), description = '', schema = { type: 'object' } }) => {
+  const fullName = server ? `${server}-${name}` : name;
+  return { fullName, metadata: { name: fullName, mcpServerName: server, mcpToolName: server ? name : undefined, description, input_schema: schema }, run };
+};
 
-// The session object the extension sees, plus what tests inspect: every execute request in
-// `calls` (with start and end times) and `emit` for session events such as subagent.selected.
+// The session object the extension sees, plus `calls`: every execute request it made.
 function createFakeSession({ tools, sessionId }) {
   const byName = new Map(tools.map((t) => [t.fullName, t]));
   const calls = [];
-  const listeners = [];
   async function execute(request) {
-    const call = { ...request, startedAt: Date.now() };
-    calls.push(call);
+    calls.push(request);
     const t = byName.get(request.name);
-    await sleep(t?.delayMs ?? 0);
-    const result = t ? await t.run(request.arguments, request) : { resultType: 'failure', textResultForLlm: `No tool named ${request.name}` };
-    call.endedAt = Date.now();
-    return result;
+    return t ? t.run(request.arguments) : { resultType: 'failure', textResultForLlm: `No tool named ${request.name}` };
   }
-  const session = {
-    sessionId,
-    rpc: { tools: { getCurrentMetadata: async () => ({ tools: tools.map((t) => t.metadata) }), execute } },
-    on: (type, handler) => {
-      const entry = { type, handler };
-      listeners.push(entry);
-      return () => listeners.splice(listeners.indexOf(entry), 1);
-    },
-  };
-  const emit = (type, data) => listeners.filter((l) => l.type === type).forEach((l) => l.handler({ type, data }));
-  return { session, calls, emit };
+  const session = { sessionId, rpc: { tools: { getCurrentMetadata: async () => ({ tools: tools.map((t) => t.metadata) }), execute } } };
+  return { session, calls };
 }
 
 // Sets the extension's environment for the duration of `load`: the given variables, and no
@@ -88,24 +71,22 @@ const readRun = (raw) => (typeof raw === 'string' ? { ok: true, ...JSON.parse(ra
 
 let loads = 0;
 
-export async function loadExtension({ tools = [], env = {}, dataDir = tempDataDir() } = {}) {
+export async function loadExtension({ tools = [] } = {}) {
   const load = ++loads;
+  const dataDir = tempDataDir();
   const host = createFakeSession({ tools, sessionId: `unit-session-${load}` });
-  let registered;
+  let handlers;
   queueSession((config) => {
-    registered = new Map(config.tools.map((t) => [t.name, t]));
+    handlers = new Map(config.tools.map((t) => [t.name, t.handler]));
     return host.session;
   });
-  await withEnv({ CODEMODE_DATA_DIR: dataDir, ...env }, () => import(`${BUNDLE}?load=${load}`));
+  await withEnv({ CODEMODE_DATA_DIR: dataDir }, () => import(`${BUNDLE}?load=${load}`));
   let toolCalls = 0;
-  const call = (name, args, invocation = {}) =>
-    registered.get(name).handler(args, { sessionId: host.session.sessionId, toolCallId: `call-${++toolCalls}`, toolName: name, arguments: args, ...invocation });
+  const call = (name, args) => handlers.get(name)(args, { sessionId: host.session.sessionId, toolCallId: `call-${++toolCalls}`, toolName: name, arguments: args });
   return {
-    host,
-    dataDir,
-    call,
-    runCode: async (code, invocation) => readRun(await call('run_code', { code }, invocation)),
-    searchFunctions: (args, invocation) => call('search_functions', args, invocation),
-    ledger: () => readJsonLines(path.join(dataDir, 'ledger.jsonl')),
+    calls: host.calls,
+    runCode: async (code) => readRun(await call('run_code', { code })),
+    searchFunctions: (args) => call('search_functions', args),
+    ledger: () => readJsonLines(readConfig({ CODEMODE_DATA_DIR: dataDir }).files.ledger),
   };
 }

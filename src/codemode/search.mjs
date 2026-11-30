@@ -1,5 +1,6 @@
-import { propertyKey } from './identifiers.mjs';
-import { oneLine } from './util.mjs';
+import { qualifiedName } from './catalog.mjs';
+import { arrayType, propertyKey } from './syntax.mjs';
+import { oneLine } from './text.mjs';
 
 // TypeScript declarations for search_functions, built from each tool's JSON schema and
 // the return shapes learned so far.
@@ -35,17 +36,15 @@ function tsType(schema, depth) {
       return 'boolean';
     case 'null':
       return 'null';
-    case 'array': {
-      const inner = tsType(schema.items, depth);
-      return /[|&]/.test(inner) ? `(${inner})[]` : `${inner}[]`;
-    }
+    case 'array':
+      return arrayType(tsType(schema.items, depth));
     default:
       return objectType(schema, depth);
   }
 }
 
 function declaration(f, learned) {
-  const key = `${f.ns}.${f.fn}`;
+  const key = qualifiedName(f);
   const returns = learned.returns ?? 'unknown';
   const methodNotes = learned.byMethod.map(({ method, shape }) => ` * returns when method=${method}: ${shape}`).join('\n');
   const doc = `/**\n * ${oneLine(f.description, 400)}${methodNotes ? `\n${methodNotes}` : ''}${returns === 'unknown' && !learned.byMethod.length ? '\n * Return shape not learned yet: inspect a small sample first.' : ''}\n */`;
@@ -84,5 +83,5 @@ export function searchFunctions(catalogFns, shapes, { query = '', limit = 6 } = 
     .sort((a, b) => b.score - a.score)
     .slice(0, Math.min(Math.max(Number(limit) || 6, 1), 20));
   if (!matches.length) return `${header}\n// No match for "${query}". Try other words.`;
-  return `${header}\n\n${matches.map(({ f }) => declaration(f, shapes.of(`${f.ns}.${f.fn}`))).join('\n\n')}`;
+  return `${header}\n\n${matches.map(({ f }) => declaration(f, shapes.of(qualifiedName(f)))).join('\n\n')}`;
 }

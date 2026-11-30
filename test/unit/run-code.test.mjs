@@ -10,14 +10,23 @@ const listItems = tool({ server: 'probe', name: 'list_items', run: () => success
 const deniedWrite = tool({ server: 'probe', name: 'write_item', run: () => denied('The user rejected this tool call') });
 
 const loadProbe = () => loadExtension({ tools: [listItems, deniedWrite] });
+const CATCH_DENIED_WRITE = 'try { await probe.write_item({ id: 1 }); } catch (e) { return e.message; }';
 
 describe('run_code', () => {
-  it('should run TypeScript and return the result with the call count', async () => {
+  it('should run TypeScript and return the script result', async () => {
     const ext = await loadProbe();
 
     const out = await ext.runCode('const items: any[] = await probe.list_items({});\nreturn items.map((i) => i.owner);');
 
-    assert.deepEqual(out, { ok: true, result: ['ana', 'ben'], calls: 1 });
+    assert.deepEqual(out.result, ['ana', 'ben']);
+  });
+
+  it('should count the inner calls a run makes', async () => {
+    const ext = await loadProbe();
+
+    const out = await ext.runCode('await probe.list_items({});\nawait probe.list_items({});\nreturn null;');
+
+    assert.equal(out.calls, 2);
   });
 
   it('should send each inner call through the session with its arguments', async () => {
@@ -25,18 +34,23 @@ describe('run_code', () => {
 
     await ext.runCode('return await probe.list_items({ count: 2 });');
 
-    assert.deepEqual(
-      ext.host.calls.map(({ name, arguments: args }) => ({ name, args })),
-      [{ name: 'probe-list_items', args: { count: 2 } }],
-    );
+    assert.deepEqual(ext.calls, [{ name: 'probe-list_items', arguments: { count: 2 } }]);
   });
 
   it('should throw a denied inner call into the script as an error it can catch', async () => {
     const ext = await loadProbe();
 
-    const out = await ext.runCode('try { await probe.write_item({ id: 1 }); } catch (e) { return e.message; }');
+    const out = await ext.runCode(CATCH_DENIED_WRITE);
 
-    assert.deepEqual(out, { ok: true, result: 'probe.write_item denied: The user rejected this tool call', calls: 1, failed: ['probe.write_item: denied'] });
+    assert.equal(out.result, 'probe.write_item denied: The user rejected this tool call');
+  });
+
+  it('should list a denied inner call under failed', async () => {
+    const ext = await loadProbe();
+
+    const out = await ext.runCode(CATCH_DENIED_WRITE);
+
+    assert.deepEqual(out.failed, ['probe.write_item: denied']);
   });
 
   it('should return a failure naming the syntax error for code that does not parse', async () => {

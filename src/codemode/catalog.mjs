@@ -1,5 +1,5 @@
-import { ident } from './identifiers.mjs';
-import { sleep } from './util.mjs';
+import { ident } from './syntax.mjs';
+import { sleep } from './timing.mjs';
 
 const SELF = new Set(['run_code', 'search_functions']);
 const BUILTINS = new Set(['view', 'grep', 'glob', 'powershell', 'bash', 'web_fetch', 'edit', 'create']);
@@ -7,6 +7,10 @@ const CACHE_MS = 15_000;
 // The tool list can be empty for a moment while the session starts.
 const READY_ATTEMPTS = 40;
 const READY_DELAY_MS = 250;
+
+export const qualifiedName = ({ ns, fn }) => `${ns}.${fn}`;
+
+export const namespacesOf = (fns) => [...new Set([...fns.values()].map((f) => f.ns))];
 
 // Where one of Copilot's tools sits in the sandbox, or null when run_code does not expose it.
 function placeOf(tool) {
@@ -16,8 +20,8 @@ function placeOf(tool) {
   return null;
 }
 
-// The session's current tools as sandbox functions keyed by `ns.fn`, cached briefly.
-// `currentTools` returns Copilot's tool metadata list.
+// The session's current tools as sandbox functions keyed by their qualified name, cached
+// briefly. `currentTools` returns Copilot's tool metadata list.
 export function createCatalog({ currentTools, log }) {
   let cache = { fns: new Map(), at: 0 };
 
@@ -37,7 +41,7 @@ export function createCatalog({ currentTools, log }) {
     for (const t of tools ?? []) {
       const place = placeOf(t);
       if (!place) continue;
-      fns.set(`${place.ns}.${place.fn}`, { ...place, name: t.name, description: t.description ?? '', schema: t.input_schema ?? { type: 'object' }, deferred: !!t.deferLoading });
+      fns.set(qualifiedName(place), { ...place, name: t.name, description: t.description ?? '', schema: t.input_schema ?? { type: 'object' }, deferred: !!t.deferLoading });
     }
     cache = { fns, at: Date.now() };
     log('catalog', { tools: tools?.length ?? 0, exposed: fns.size, deferred: [...fns.values()].filter((f) => f.deferred).length });
