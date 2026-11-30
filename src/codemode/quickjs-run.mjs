@@ -2,10 +2,13 @@
 // wrapper, the race against the run's abort signal, and teardown.
 import { namespacesOf } from './catalog.mjs';
 
-// __stringify is captured before the script runs, so a script that replaces
-// JSON.stringify cannot make run_code send the model text that is not JSON.
+// __stringify, __then and __apply are captured before the script runs, so a script that
+// replaces JSON.stringify, Promise.prototype.then or Reflect.apply cannot change how
+// run_code serializes or reports its outcome.
 const PRELUDE = `
 const __stringify = JSON.stringify.bind(JSON);
+const __then = Promise.prototype.then;
+const __apply = Reflect.apply;
 const __mk = (ns) => new Proxy({}, { get: (_, fn) => (typeof fn !== 'string' || fn === 'then') ? undefined
   : async (input = {}) => JSON.parse(await __call(ns, fn, JSON.stringify(input ?? {}))) });
 const __fmt = (a) => a.map((x) => typeof x === 'string' ? x : JSON.stringify(x)).join(' ');
@@ -16,8 +19,8 @@ globalThis.callTool = async (name, input = {}) => JSON.parse(await __call('', St
 const namespaceSetup = (fns) => namespacesOf(fns).map((ns) => `globalThis[${JSON.stringify(ns)}] = __mk(${JSON.stringify(ns)});`).join('\n');
 
 // Serializes the result and `state` once, inside QuickJS, into two JSON strings; a value
-// JSON cannot represent fails the run. `js` stays on the first line so
-// stack traces keep the script's line numbers.
+// JSON cannot represent fails the run. `js` stays on the first line so stack traces keep
+// the script's line numbers.
 const wrapProgram = (js) => `(async () => { const __r = await ${js}();
   const __json = (v, name, rule) => {
     let j;
@@ -36,7 +39,7 @@ const describeError = (e) =>
 function runJobs(vm, runtime, fail) {
   try {
     const res = runtime.executePendingJobs();
-    if (res.error) fail(new Error(describeError(vm.dump(res.error))));
+    if (res.error) fail(new Error(dumpedError(vm, res.error)));
     res.dispose();
   } catch (err) {
     fail(err);
@@ -91,22 +94,49 @@ const aborted = (signal) => new Promise((resolve) => (signal.aborted ? resolve()
 
 const failed = (error) => ({ kind: 'failed', error });
 
-// Starts the script. It reports through two host callbacks passed in as arguments, so the
-// script cannot reach them, and each callback reads its values at once, so no QuickJS
-// handle outlives the run. Resolves to failed or { kind: 'returned', json, state }.
+// Attaches the host callbacks to the program's promise. Evaluated apart from the script, so
+// the script cannot reach the callbacks.
+const REPORTER = '(p, done, failed) => __apply(__then, p, [(r) => done(r.v, r.s), failed])';
+
+const isJson = (text) => {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+// Carried text that is not JSON would break every later run, so check what came back.
+const returnedOutcome = (json, state) => (isJson(json) && isJson(state) ? { kind: 'returned', json, state } : failed('run_code got a result or state that is not JSON'));
+
+// vm.dump can overflow the host stack on a deeply nested thrown value.
+function dumpedError(vm, e) {
+  try {
+    return describeError(vm.dump(e));
+  } catch (err) {
+    return err.message;
+  }
+}
+
+// Starts the script. Its outcome comes back through two host callbacks that read their
+// values at once, so no QuickJS handle outlives the run. Resolves to failed or
+// { kind: 'returned', json, state }.
 function startProgram(vm, js) {
   return new Promise((resolve) => {
-    const program = vm.unwrapResult(vm.evalCode(`(__done, __failed) => ${wrapProgram(js)}.then((r) => __done(r.v, r.s), __failed)`, 'run_code.js'));
-    const done = vm.newFunction('done', (v, s) => resolve({ kind: 'returned', json: vm.getString(v), state: vm.getString(s) }));
-    const fail = vm.newFunction('failed', (e) => resolve(failed(describeError(vm.dump(e)))));
+    const reporter = vm.unwrapResult(vm.evalCode(REPORTER));
+    const done = vm.newFunction('done', (v, s) => resolve(returnedOutcome(vm.getString(v), vm.getString(s))));
+    const fail = vm.newFunction('failed', (e) => resolve(failed(dumpedError(vm, e))));
+    const handles = [reporter, done, fail];
     try {
-      vm.unwrapResult(vm.callFunction(program, vm.undefined, done, fail)).dispose();
+      const program = vm.unwrapResult(vm.evalCode(wrapProgram(js), 'run_code.js'));
+      handles.push(program);
+      vm.unwrapResult(vm.callFunction(reporter, vm.undefined, program, done, fail)).dispose();
     } finally {
-      [program, done, fail].forEach((h) => h.dispose());
+      handles.forEach((h) => h.dispose());
     }
   });
 }
-
 async function runProgram(vm, runtime, { js, fns, carried, signal, fail }) {
   vm.unwrapResult(vm.evalCode(PRELUDE)).dispose();
   // JSON.parse, not a source literal: QuickJS's parser overflows the host stack on values

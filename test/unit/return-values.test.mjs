@@ -86,6 +86,31 @@ describe('run_code return values', () => {
     assert.equal(out.error, 'Maximum call stack size exceeded');
   });
 
+  it('should fail with a stack error when a script throws a value nested too deeply', async () => {
+    const ext = await loadProbe();
+
+    const out = await ext.runCode('let o = 1;\nfor (let i = 0; i < 5000; i++) o = { a: o };\nthrow o;');
+
+    assert.equal(out.error, 'Maximum call stack size exceeded');
+  });
+
+  it('should not let a script reach the callbacks that report its outcome', async () => {
+    const ext = await loadProbe();
+
+    const out = await ext.runCode('return [typeof __done, typeof __failed];');
+
+    assert.deepEqual(out.result, ['undefined', 'undefined']);
+  });
+
+  it('should run the next script normally after a script replaced Promise.prototype.then', async () => {
+    const ext = await loadProbe();
+    await ext.runCode("Promise.prototype.then = function (ok) { ok({ v: '1', s: 'oops' }); };\nreturn 1;");
+
+    const next = await ext.runCode('return 2;');
+
+    assert.equal(next.result, 2);
+  });
+
   it('should record a run whose return value could not be serialized in the ledger', async () => {
     const ext = await loadProbe();
 

@@ -3952,6 +3952,8 @@ ${body}
 // src/codemode/quickjs-run.mjs
 var PRELUDE = `
 const __stringify = JSON.stringify.bind(JSON);
+const __then = Promise.prototype.then;
+const __apply = Reflect.apply;
 const __mk = (ns) => new Proxy({}, { get: (_, fn) => (typeof fn !== 'string' || fn === 'then') ? undefined
   : async (input = {}) => JSON.parse(await __call(ns, fn, JSON.stringify(input ?? {}))) });
 const __fmt = (a) => a.map((x) => typeof x === 'string' ? x : JSON.stringify(x)).join(' ');
@@ -3973,7 +3975,7 @@ ${String(e.stack).split("\n").slice(0, 4).join("\n")}` : ""}` : String(e) || "Th
 function runJobs(vm, runtime, fail) {
   try {
     const res = runtime.executePendingJobs();
-    if (res.error) fail(new Error(describeError(vm.dump(res.error))));
+    if (res.error) fail(new Error(dumpedError(vm, res.error)));
     res.dispose();
   } catch (err) {
     fail(err);
@@ -4018,15 +4020,35 @@ function bindLog(vm, logs, limit) {
 }
 var aborted = (signal) => new Promise((resolve) => signal.aborted ? resolve() : signal.addEventListener("abort", () => resolve(), { once: true }));
 var failed = (error) => ({ kind: "failed", error });
+var REPORTER = "(p, done, failed) => __apply(__then, p, [(r) => done(r.v, r.s), failed])";
+var isJson = (text) => {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+};
+var returnedOutcome = (json, state) => isJson(json) && isJson(state) ? { kind: "returned", json, state } : failed("run_code got a result or state that is not JSON");
+function dumpedError(vm, e) {
+  try {
+    return describeError(vm.dump(e));
+  } catch (err) {
+    return err.message;
+  }
+}
 function startProgram(vm, js) {
   return new Promise((resolve) => {
-    const program = vm.unwrapResult(vm.evalCode(`(__done, __failed) => ${wrapProgram(js)}.then((r) => __done(r.v, r.s), __failed)`, "run_code.js"));
-    const done = vm.newFunction("done", (v, s) => resolve({ kind: "returned", json: vm.getString(v), state: vm.getString(s) }));
-    const fail = vm.newFunction("failed", (e) => resolve(failed(describeError(vm.dump(e)))));
+    const reporter = vm.unwrapResult(vm.evalCode(REPORTER));
+    const done = vm.newFunction("done", (v, s) => resolve(returnedOutcome(vm.getString(v), vm.getString(s))));
+    const fail = vm.newFunction("failed", (e) => resolve(failed(dumpedError(vm, e))));
+    const handles = [reporter, done, fail];
     try {
-      vm.unwrapResult(vm.callFunction(program, vm.undefined, done, fail)).dispose();
+      const program = vm.unwrapResult(vm.evalCode(wrapProgram(js), "run_code.js"));
+      handles.push(program);
+      vm.unwrapResult(vm.callFunction(reporter, vm.undefined, program, done, fail)).dispose();
     } finally {
-      [program, done, fail].forEach((h) => h.dispose());
+      handles.forEach((h) => h.dispose());
     }
   });
 }
