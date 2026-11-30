@@ -1,0 +1,10 @@
+name: setup
+description: Install Node and the locked dev dependencies.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 24
+    - run: npm ci
+      shell: bash
