@@ -22,7 +22,7 @@ Every inner call still goes through Copilot's permission rules, hooks and approv
 ### Copilot CLI
 
 ```sh
-copilot plugin marketplace add zekariasasaminew/copilot-codemode#v0.2.1
+copilot plugin marketplace add zekariasasaminew/copilot-codemode#v0.3.0
 copilot plugin install copilot-codemode@copilot-codemode
 copilot plugin list   # copilot-codemode should be listed and enabled
 ```
