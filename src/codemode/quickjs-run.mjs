@@ -16,21 +16,36 @@ globalThis.callTool = async (name, input = {}) => JSON.parse(await __call('', St
 const namespaceSetup = (fns) => namespacesOf(fns).map((ns) => `globalThis[${JSON.stringify(ns)}] = __mk(${JSON.stringify(ns)});`).join('\n');
 
 // Serializes the result and `state` once, inside QuickJS, and hands the host two JSON
-// strings. `js` stays on the first line so stack traces keep the script's line numbers.
+// strings; a value JSON cannot represent fails the run. `js` stays on the first line so
+// stack traces keep the script's line numbers.
 const wrapProgram = (js) => `(async () => { const __r = await ${js}();
-  const __json = (what, v) => { try { return __stringify(v); } catch (e) { throw new TypeError('run_code could not serialize ' + what + ': ' + e.message); } };
-  const __v = __r === undefined ? null : __r;
-  const __j = __json('the return value', __v);
-  if (__j === undefined) throw new TypeError('run_code can only return JSON values, not a ' + typeof __v);
-  return { v: __j, s: __json('state', globalThis.state ?? {}) };
+  const __json = (v, name, rule) => {
+    let j;
+    try { j = __stringify(v); } catch (e) { throw new TypeError('run_code could not serialize ' + name + ': ' + e.message); }
+    if (j === undefined) throw new TypeError('run_code can only ' + rule + ', not a ' + typeof v);
+    return j;
+  };
+  return { v: __json(__r === undefined ? null : __r, 'the return value', 'return JSON values'), s: __json(globalThis.state ?? {}, 'state', 'keep JSON values in state') };
 })()`;
 
 const describeError = (e) =>
   typeof e === 'object' && e ? `${e.name ?? 'Error'}: ${e.message}${e.stack ? `\n${String(e.stack).split('\n').slice(0, 4).join('\n')}` : ''}` : String(e) || 'The script threw an empty value';
 
+// Runs QuickJS's pending jobs. An error that escapes QuickJS (a job's uncaught exception,
+// or a host error such as a V8 stack overflow inside QuickJS) ends the run through `fail`.
+function runJobs(vm, runtime, fail) {
+  try {
+    const res = runtime.executePendingJobs();
+    if (res.error) fail(new Error(describeError(vm.dump(res.error))));
+    res.dispose();
+  } catch (err) {
+    fail(err);
+  }
+}
+
 // __call(ns, fn, argsJson) returns a QuickJS promise settled by the host-side invoke. Each
 // promise stays in `deferreds` until it settles, so teardown can free the unsettled ones.
-function bindCall(vm, runtime, invoke, { isAlive, deferreds }) {
+function bindCall(vm, runtime, invoke, { isAlive, deferreds, fail }) {
   const callFn = vm.newFunction('__call', (nsH, fnH, argsH) => {
     const ns = vm.getString(nsH);
     const fn = vm.getString(fnH);
@@ -52,7 +67,7 @@ function bindCall(vm, runtime, invoke, { isAlive, deferreds }) {
       });
     deferred.settled.then(() => {
       deferreds.delete(deferred);
-      if (isAlive()) runtime.executePendingJobs();
+      if (isAlive()) runJobs(vm, runtime, fail);
     });
     return deferred.handle;
   });
@@ -73,24 +88,43 @@ function bindLog(vm, logs, limit) {
 }
 
 const abortedBy = (signal) =>
-  new Promise((resolve) => (signal.aborted ? resolve({ aborted: true }) : signal.addEventListener('abort', () => resolve({ aborted: true }), { once: true })));
+  new Promise((resolve) => (signal.aborted ? resolve({ kind: 'aborted' }) : signal.addEventListener('abort', () => resolve({ kind: 'aborted' }), { once: true })));
 
-// The settled script as { kind: 'failed', error } or { kind: 'returned', json, state }, with
-// the result and `state` as JSON text. Disposes the promise's result handle.
-function takeOutcome(vm, res, signal) {
-  if (res.aborted) return { kind: 'failed', error: signal.reason.message };
-  if (res.error) {
-    const e = vm.dump(res.error);
-    res.error.dispose();
-    return { kind: 'failed', error: describeError(e) };
+// Whichever comes first: the script's promise settling, or the run's signal aborting.
+const race = (settled, signal) => Promise.race([settled.then((result) => ({ kind: 'settled', result })), abortedBy(signal)]);
+
+const failed = (error) => ({ kind: 'failed', error });
+
+// The settled script as failed or { kind: 'returned', json, state }, with the result and
+// `state` as JSON text. Disposes the result handle.
+function readSettled(vm, result) {
+  if (result.error) {
+    const e = vm.dump(result.error);
+    result.error.dispose();
+    return failed(describeError(e));
   }
-  const read = (key) => vm.getProp(res.value, key).consume((h) => vm.getString(h));
-  const outcome = { kind: 'returned', json: read('v'), state: read('s') };
-  res.value.dispose();
-  return outcome;
+  const read = (key) => vm.getProp(result.value, key).consume((h) => vm.getString(h));
+  const returned = { kind: 'returned', json: read('v'), state: read('s') };
+  result.value.dispose();
+  return returned;
 }
 
-async function runProgram(vm, runtime, { js, fns, carried, signal }) {
+// An aborted run fails with the abort's reason, even if the script settled as it was
+// interrupted.
+function takeOutcome(vm, raced, signal) {
+  switch (raced.kind) {
+    case 'aborted':
+      return failed(signal.reason.message);
+    case 'settled':
+      if (!signal.aborted) return readSettled(vm, raced.result);
+      (raced.result.value ?? raced.result.error).dispose();
+      return failed(signal.reason.message);
+    default:
+      throw new Error(`Unknown race result: ${raced.kind}`);
+  }
+}
+
+async function runProgram(vm, runtime, { js, fns, carried, signal, fail }) {
   vm.unwrapResult(vm.evalCode(PRELUDE)).dispose();
   // JSON.parse, not a source literal: QuickJS's parser overflows the host stack on values
   // nested a few hundred levels deep, which JSON.parse and JSON.stringify handle.
@@ -98,8 +132,8 @@ async function runProgram(vm, runtime, { js, fns, carried, signal }) {
   const promiseHandle = vm.unwrapResult(vm.evalCode(wrapProgram(js), 'run_code.js'));
   const settled = vm.resolvePromise(promiseHandle);
   promiseHandle.dispose();
-  runtime.executePendingJobs();
-  return takeOutcome(vm, await Promise.race([settled, abortedBy(signal)]), signal);
+  runJobs(vm, runtime, fail);
+  return takeOutcome(vm, await race(settled, signal), signal);
 }
 
 // Frees every unsettled call promise, then the context and runtime. A promise left alive
@@ -116,26 +150,31 @@ function teardown(vm, runtime, deferreds) {
 }
 
 // Runs `js` with `carried` state and $last as globals until the script settles or
-// `controller` aborts (wall clock, cancellation). Aborts `controller` itself once the script
-// settles, so calls still queued are cancelled before the runtime is freed.
-export async function evaluate(QuickJS, { js, fns, invoke, run, carried, limits, controller }) {
+// `controller` aborts (wall clock, cancellation, an error that escaped QuickJS). Aborts
+// `controller` itself once the script settles, so calls still queued are cancelled before
+// the runtime is freed.
+export async function evaluate(QuickJS, { js, fns, invoke, run, carried, limits, controller, endAtDeadline }) {
   const { signal } = controller;
-  const deadline = run.started + limits.wallMs;
+  const fail = (err) => controller.abort(err);
   const runtime = QuickJS.newRuntime();
   runtime.setMemoryLimit(limits.memoryBytes);
   runtime.setMaxStackSize(limits.stackBytes);
-  // A CPU-bound script blocks the event loop, so timers cannot abort it: check the deadline here too.
-  runtime.setInterruptHandler(() => signal.aborted || Date.now() > deadline);
+  // A CPU-bound script blocks the event loop, so the wall-clock timer cannot end it: the
+  // interrupt handler checks the deadline too.
+  runtime.setInterruptHandler(() => {
+    if (Date.now() > run.deadline) endAtDeadline();
+    return signal.aborted;
+  });
   const vm = runtime.newContext();
   let alive = true;
   const deferreds = new Set();
-  bindCall(vm, runtime, invoke, { isAlive: () => alive, deferreds });
+  bindCall(vm, runtime, invoke, { isAlive: () => alive, deferreds, fail });
   bindLog(vm, run.logs, limits.logChars);
   let outcome;
   try {
-    outcome = await runProgram(vm, runtime, { js, fns, carried, signal });
+    outcome = await runProgram(vm, runtime, { js, fns, carried, signal, fail });
   } catch (err) {
-    outcome = { kind: 'failed', error: err.message };
+    outcome = failed(err.message);
   }
   controller.abort(new Error('The run ended before this call was sent'));
   alive = false;

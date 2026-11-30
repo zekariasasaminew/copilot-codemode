@@ -1,12 +1,11 @@
 // Issue #1: a run that ends with tool calls still in flight or queued.
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { denied, loadExtension, success, tool } from './harness.mjs';
+import { denied, loadExtension, sleep, success, tool } from './harness.mjs';
 
 const CALL_MS = 100;
 // Long enough for every call a run left queued to have started, if anything still starts them.
 const QUIET_MS = 800;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const writeItem = tool({ server: 'probe', name: 'write_item', delayMs: CALL_MS, run: () => success({ ok: true }) });
 const lockedItem = tool({ server: 'probe', name: 'locked_item', run: () => denied('The user rejected this tool call') });
@@ -18,10 +17,27 @@ const FAN_OUT_WITH_DENIAL = 'await Promise.all(Array.from({ length: 50 }, (_, i)
 // 40 writes: 5 rounds of 8 at CALL_MS each.
 const FAN_OUT = 'await Promise.all(Array.from({ length: 40 }, (_, i) => probe.write_item({ id: i })));\nreturn "done";';
 
+// A tool that aborts the run_code call's invocation signal when the script calls it, so a
+// test can cancel a run at a known point.
+function cancelTool() {
+  const controller = new AbortController();
+  const cancelRun = tool({
+    server: 'probe',
+    name: 'cancel_run',
+    run: () => {
+      controller.abort();
+      return success(null);
+    },
+  });
+  return { signal: controller.signal, cancelRun };
+}
+// cancel_run takes the first slot and 7 writes the rest, so 33 writes are queued when it cancels.
+const CANCEL_DURING_FAN_OUT = 'await Promise.all([probe.cancel_run({}), ...Array.from({ length: 40 }, (_, i) => probe.write_item({ id: i }))]);\nreturn "done";';
+
 // Runs `code` once, then waits QUIET_MS and collects the inner calls that started after
 // run_code returned.
-async function runToEnd(code, { env, signal } = {}) {
-  const ext = await loadExtension({ tools: [writeItem, lockedItem, slowItem], env });
+async function runToEnd(code, { env, signal, extraTools = [], metadataDelayMs } = {}) {
+  const ext = await loadExtension({ tools: [writeItem, lockedItem, slowItem, ...extraTools], env, metadataDelayMs });
   const out = await ext.runCode(code, { signal });
   const returnedAt = Date.now();
   await sleep(QUIET_MS);
@@ -97,16 +113,44 @@ describe('run_code when the wall-clock limit ends a run with calls pending', { c
 });
 
 describe('run_code when its invocation signal aborts', { concurrency: true }, () => {
+  const cancelMidRun = () => {
+    const { signal, cancelRun } = cancelTool();
+    return runToEnd(CANCEL_DURING_FAN_OUT, { signal, extraTools: [cancelRun] });
+  };
+
   it('should stop the run with a cancellation error', async () => {
-    const { out } = await runToEnd(FAN_OUT, { signal: AbortSignal.timeout(150) });
+    const { out } = await cancelMidRun();
 
     assert.equal(out.error, 'Run cancelled: Copilot aborted the run_code call');
   });
 
   it('should start no inner call after run_code returns', async () => {
-    const { lateCalls } = await runToEnd(FAN_OUT, { signal: AbortSignal.timeout(150) });
+    const { lateCalls } = await cancelMidRun();
 
     assert.deepEqual(lateCalls, []);
+  });
+
+  it('should report the calls cancelled by the abort', async () => {
+    const { out } = await cancelMidRun();
+
+    assert.deepEqual(out.cancelled, { 'probe.write_item': 33 });
+  });
+});
+
+describe('run_code when its invocation signal aborts before the script starts', { concurrency: true }, () => {
+  // The tool list takes 300 ms to load, so the abort lands before the script can start.
+  const cancelDuringLoad = () => runToEnd(FAN_OUT, { signal: AbortSignal.timeout(50), metadataDelayMs: 300 });
+
+  it('should stop the run with a cancellation error', async () => {
+    const { out } = await cancelDuringLoad();
+
+    assert.equal(out.error, 'Run cancelled: Copilot aborted the run_code call');
+  });
+
+  it('should send no inner call', async () => {
+    const { ext } = await cancelDuringLoad();
+
+    assert.deepEqual(ext.calls, []);
   });
 });
 

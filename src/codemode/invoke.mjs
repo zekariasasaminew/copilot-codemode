@@ -1,6 +1,7 @@
 // Host side of one run's tool calls: lookup, call budget, concurrency, per-call timeout,
 // and the trace entry the ledger records for each call. When the run's `signal` aborts,
 // calls still waiting for a slot are cancelled and never sent.
+import { CALL_STATUS } from './call-status.mjs';
 import { namespacesOf, qualifiedName } from './catalog.mjs';
 import { oneLine } from './text.mjs';
 import { normalizeResult } from './tool-result.mjs';
@@ -10,15 +11,32 @@ const ERROR_EXCERPT_CHARS = 1500;
 
 class CallTimeout extends Error {}
 
-// At most `concurrency` calls at once; the rest wait in order and are rejected when `signal` aborts.
+// At most `concurrency` calls at once; the rest wait in order. When `signal` aborts, every
+// waiting call is cancelled at once: its `onCancel` runs synchronously and acquire() rejects.
 function createLimiter(concurrency, signal) {
   let active = 0;
   const waiting = [];
-  signal.addEventListener('abort', () => waiting.splice(0).forEach((w) => w.reject(signal.reason)), { once: true });
-  return {
-    acquire: () => (active < concurrency ? (active++, Promise.resolve()) : new Promise((resolve, reject) => waiting.push({ resolve, reject }))),
-    release: () => (waiting.length ? waiting.shift().resolve() : active--),
-  };
+  signal.addEventListener(
+    'abort',
+    () =>
+      waiting.splice(0).forEach((w) => {
+        w.onCancel();
+        w.reject(signal.reason);
+      }),
+    { once: true },
+  );
+  const release = () => (waiting.length ? waiting.shift().resolve() : active--);
+  async function acquire({ onCancel }) {
+    if (active < concurrency) active++;
+    else await new Promise((resolve, reject) => waiting.push({ resolve, reject, onCancel }));
+    // A slot handed over just before the abort is given back unused.
+    if (signal.aborted) {
+      onCancel();
+      release();
+      throw signal.reason;
+    }
+  }
+  return { acquire, release };
 }
 
 const unknownFunction = (name, hint) => new Error(`Unknown function ${name}. ${hint}`);
@@ -47,6 +65,12 @@ function withTimeout(promise, ms) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+// The trace type and the error the script sees when a call throws or times out.
+const callFailure = (err, fn, timeoutMs) =>
+  err instanceof CallTimeout
+    ? { type: CALL_STATUS.timeout, error: new Error(`${fn} timed out after ${timeoutMs} ms. It may still complete: check its effect before retrying it.`) }
+    : { type: CALL_STATUS.error, error: err };
+
 function parseJson(text) {
   try {
     return JSON.parse(text);
@@ -57,48 +81,23 @@ function parseJson(text) {
 
 export function createInvoker({ fns, trace, execute, shapes, limits, log, signal }) {
   const limiter = createLimiter(limits.concurrency, signal);
-  const queued = new Set();
-  signal.addEventListener('abort', () => queued.forEach((t) => (t.type = 'cancelled')), { once: true });
-
-  async function waitForSlot(t) {
-    queued.add(t);
-    try {
-      await limiter.acquire();
-    } finally {
-      queued.delete(t);
-    }
-    // The slot can be handed over just before the run ends; give it back unused.
-    if (signal.aborted) {
-      limiter.release();
-      throw signal.reason;
-    }
-  }
-
-  // The tool's raw result. A call that throws or times out keeps its kind in `t.type`.
-  async function send(entry, args, t) {
-    try {
-      return await withTimeout(execute({ name: entry.name, arguments: args ?? {} }), limits.callTimeoutMs);
-    } catch (err) {
-      if (!(err instanceof CallTimeout)) {
-        t.type = 'error';
-        throw err;
-      }
-      t.type = 'timeout';
-      throw new Error(`${t.fn} timed out after ${limits.callTimeoutMs} ms. It may still complete: check its effect before retrying it.`);
-    }
-  }
-
   return async function invoke(ns, fn, args) {
     if (signal.aborted) throw signal.reason;
     // `ns` is empty when the script used callTool(name).
     const entry = ns ? findByQualifiedName(fns, ns, fn) : findByToolName(fns, fn);
     if (trace.length >= limits.maxCalls) throw new Error(`Call budget exhausted (${limits.maxCalls} calls per run)`);
-    const t = { fn: qualifiedName(entry), method: args?.method, ms: 0, chars: 0, ok: false };
+    const t = { fn: qualifiedName(entry), method: args?.method, ms: 0, chars: 0, ok: false, type: CALL_STATUS.queued };
     trace.push(t);
-    await waitForSlot(t);
+    await limiter.acquire({ onCancel: () => (t.type = CALL_STATUS.cancelled) });
     const t0 = Date.now();
     try {
-      const r = normalizeResult(await send(entry, args, t), log);
+      t.type = CALL_STATUS.sent;
+      const raw = await withTimeout(execute({ name: entry.name, arguments: args ?? {} }), limits.callTimeoutMs).catch((err) => {
+        const failure = callFailure(err, t.fn, limits.callTimeoutMs);
+        t.type = failure.type;
+        throw failure.error;
+      });
+      const r = normalizeResult(raw, log);
       t.chars = r.text?.length ?? 0;
       t.type = r.type ?? 'success';
       if (r.spilled) t.spilled = true;

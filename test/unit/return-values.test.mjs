@@ -61,6 +61,31 @@ describe('run_code return values', () => {
     assert.equal(out.result, 1000);
   });
 
+  it('should fail with a clear error when the script sets state to a function', async () => {
+    const ext = await loadProbe();
+
+    const out = await ext.runCode('state = () => 1;\nreturn 1;');
+
+    assert.match(out.error, /^TypeError: run_code can only keep JSON values in state, not a function\n/);
+  });
+
+  it('should run the next script normally after a script set state to a function', async () => {
+    const ext = await loadProbe();
+    await ext.runCode('state = () => 1;\nreturn 1;');
+
+    const next = await ext.runCode('return 2;');
+
+    assert.equal(next.result, 2);
+  });
+
+  it('should fail with a stack error when a script that awaited a call returns a value nested too deeply', async () => {
+    const ext = await loadProbe();
+
+    const out = await ext.runCode(`await probe.echo_text({});\n${NESTED_5000}`);
+
+    assert.equal(out.error, 'Maximum call stack size exceeded');
+  });
+
   it('should record a run whose return value could not be serialized in the ledger', async () => {
     const ext = await loadProbe();
 

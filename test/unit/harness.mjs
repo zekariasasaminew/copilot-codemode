@@ -8,7 +8,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BUNDLES } from '../../scripts/bundles.mjs';
 import { readConfig } from '../../src/codemode/config.mjs';
+import { serialize } from '../../src/codemode/serial.mjs';
 import { SDK_SPECIFIERS } from '../../src/codemode/sdk.mjs';
+import { sleep } from '../../src/codemode/timing.mjs';
 import { queueSession } from './fake-sdk.mjs';
 
 const FAKE_SDK = new URL('./fake-sdk.mjs', import.meta.url).href;
@@ -31,7 +33,7 @@ function tempDataDir() {
 export const success = (value) => ({ resultType: 'success', textResultForLlm: typeof value === 'string' ? value : JSON.stringify(value) });
 export const denied = (reason) => ({ resultType: 'denied', textResultForLlm: reason, error: reason });
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export { sleep };
 
 // A tool the fake session offers. With `server` it is an MCP tool named `<server>-<name>`,
 // otherwise a built-in. `run(args)` returns its result after `delayMs`.
@@ -41,8 +43,8 @@ export const tool = ({ server, name, run = () => success(null), description = ''
 };
 
 // The session object the extension sees, plus `calls`: every execute request it made, with
-// the time it started.
-function createFakeSession({ tools, sessionId }) {
+// the time it started. `metadataDelayMs` delays each read of the tool list.
+function createFakeSession({ tools, sessionId, metadataDelayMs }) {
   const byName = new Map(tools.map((t) => [t.fullName, t]));
   const calls = [];
   async function execute(request) {
@@ -51,7 +53,11 @@ function createFakeSession({ tools, sessionId }) {
     await sleep(t.delayMs);
     return t.run(request.arguments);
   }
-  const session = { sessionId, rpc: { tools: { getCurrentMetadata: async () => ({ tools: tools.map((t) => t.metadata) }), execute } } };
+  async function getCurrentMetadata() {
+    await sleep(metadataDelayMs);
+    return { tools: tools.map((t) => t.metadata) };
+  }
+  const session = { sessionId, rpc: { tools: { getCurrentMetadata, execute } } };
   return { session, calls };
 }
 
@@ -76,18 +82,13 @@ const readRun = (raw) => (typeof raw === 'string' ? { ok: true, ...JSON.parse(ra
 
 let loads = 0;
 // Loads run one at a time: each sets process.env and queues its fake session for the import.
-let loading = Promise.resolve();
-const oneAtATime = (load) => {
-  const next = loading.then(load);
-  loading = next.catch(() => {});
-  return next;
-};
+const oneAtATime = serialize((load) => load());
 
 // `env` sets CODEMODE_* variables for this load.
-export async function loadExtension({ tools = [], env = {} } = {}) {
+export async function loadExtension({ tools = [], env = {}, metadataDelayMs = 0 } = {}) {
   const load = ++loads;
   const dataDir = tempDataDir();
-  const host = createFakeSession({ tools, sessionId: `unit-session-${load}` });
+  const host = createFakeSession({ tools, sessionId: `unit-session-${load}`, metadataDelayMs });
   let handlers;
   await oneAtATime(() => {
     queueSession((config) => {
@@ -97,15 +98,15 @@ export async function loadExtension({ tools = [], env = {} } = {}) {
     return withEnv(() => import(`${BUNDLE}?load=${load}`), { vars: { ...env, CODEMODE_DATA_DIR: dataDir } });
   });
   let toolCalls = 0;
-  const call = (name, args, invocation) =>
-    handlers.get(name)(args, { sessionId: host.session.sessionId, toolCallId: `call-${++toolCalls}`, toolName: name, arguments: args, ...invocation });
+  // `signal` is passed as the invocation's abort signal.
+  const call = (name, { args, signal }) =>
+    handlers.get(name)(args, { sessionId: host.session.sessionId, toolCallId: `call-${++toolCalls}`, toolName: name, arguments: args, signal });
   const files = readConfig({ CODEMODE_DATA_DIR: dataDir }).files;
   return {
     calls: host.calls,
     callsStartedAfter: (time) => host.calls.filter((c) => c.startedAt > time),
-    // `signal` is passed as the invocation's abort signal.
-    runCode: async (code, { signal } = {}) => readRun(await call('run_code', { code }, { signal })),
-    searchFunctions: (args) => call('search_functions', args),
+    runCode: async (code, { signal } = {}) => readRun(await call('run_code', { args: { code }, signal })),
+    searchFunctions: (args) => call('search_functions', { args }),
     ledger: () => readJsonLines(files.ledger),
     extensionLog: () => (existsSync(files.log) ? readFileSync(files.log, 'utf8') : ''),
   };

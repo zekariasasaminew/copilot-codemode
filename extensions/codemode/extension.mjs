@@ -3766,13 +3766,23 @@ function readConfig(env) {
 
 // src/codemode/ledger.mjs
 import { appendFileSync } from "node:fs";
+
+// src/codemode/call-status.mjs
+var CALL_STATUS = Object.freeze({ queued: "queued", sent: "sent", cancelled: "cancelled", timeout: "timeout", error: "error" });
+var isCancelled = (t) => t.type === CALL_STATUS.cancelled;
+var isUnfinished = (t) => t.type === CALL_STATUS.sent;
+var isPending = (t) => t.type === CALL_STATUS.queued || isUnfinished(t);
+var isFailed = (t) => !t.ok && !isCancelled(t) && !isPending(t);
+var sentCalls = (trace) => trace.filter((t) => !isCancelled(t));
+
+// src/codemode/ledger.mjs
 var RETURNED_EXCERPT_CHARS = 4e3;
 function createLedger({ file, currentSessionId }) {
   return function record({ ok, run, text, error }) {
     const keptChars = run.trace.reduce((n, t) => n + t.chars, 0);
     appendFileSync(
       file,
-      `${JSON.stringify({ at: new Date(run.started).toISOString(), session: currentSessionId(), ok, ms: Date.now() - run.started, calls: run.trace.length, keptChars, returnedChars: text.length, error, returned: text.slice(0, RETURNED_EXCERPT_CHARS), trace: run.trace })}
+      `${JSON.stringify({ at: new Date(run.started).toISOString(), session: currentSessionId(), ok, ms: Date.now() - run.started, calls: sentCalls(run.trace).length, keptChars, returnedChars: text.length, error, returned: text.slice(0, RETURNED_EXCERPT_CHARS), trace: run.trace })}
 `
     );
   };
@@ -3840,11 +3850,25 @@ var CallTimeout = class extends Error {
 function createLimiter(concurrency, signal) {
   let active = 0;
   const waiting = [];
-  signal.addEventListener("abort", () => waiting.splice(0).forEach((w) => w.reject(signal.reason)), { once: true });
-  return {
-    acquire: () => active < concurrency ? (active++, Promise.resolve()) : new Promise((resolve, reject) => waiting.push({ resolve, reject })),
-    release: () => waiting.length ? waiting.shift().resolve() : active--
-  };
+  signal.addEventListener(
+    "abort",
+    () => waiting.splice(0).forEach((w) => {
+      w.onCancel();
+      w.reject(signal.reason);
+    }),
+    { once: true }
+  );
+  const release = () => waiting.length ? waiting.shift().resolve() : active--;
+  async function acquire({ onCancel }) {
+    if (active < concurrency) active++;
+    else await new Promise((resolve, reject) => waiting.push({ resolve, reject, onCancel }));
+    if (signal.aborted) {
+      onCancel();
+      release();
+      throw signal.reason;
+    }
+  }
+  return { acquire, release };
 }
 var unknownFunction = (name, hint) => new Error(`Unknown function ${name}. ${hint}`);
 var namespacesHint = (fns) => `Namespaces: ${namespacesOf(fns).join(", ")}`;
@@ -3867,6 +3891,7 @@ function withTimeout(promise, ms) {
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
+var callFailure = (err, fn, timeoutMs) => err instanceof CallTimeout ? { type: CALL_STATUS.timeout, error: new Error(`${fn} timed out after ${timeoutMs} ms. It may still complete: check its effect before retrying it.`) } : { type: CALL_STATUS.error, error: err };
 function parseJson(text) {
   try {
     return JSON.parse(text);
@@ -3876,42 +3901,22 @@ function parseJson(text) {
 }
 function createInvoker({ fns, trace, execute, shapes: shapes2, limits, log: log2, signal }) {
   const limiter = createLimiter(limits.concurrency, signal);
-  const queued = /* @__PURE__ */ new Set();
-  signal.addEventListener("abort", () => queued.forEach((t) => t.type = "cancelled"), { once: true });
-  async function waitForSlot(t) {
-    queued.add(t);
-    try {
-      await limiter.acquire();
-    } finally {
-      queued.delete(t);
-    }
-    if (signal.aborted) {
-      limiter.release();
-      throw signal.reason;
-    }
-  }
-  async function send(entry, args, t) {
-    try {
-      return await withTimeout(execute({ name: entry.name, arguments: args ?? {} }), limits.callTimeoutMs);
-    } catch (err) {
-      if (!(err instanceof CallTimeout)) {
-        t.type = "error";
-        throw err;
-      }
-      t.type = "timeout";
-      throw new Error(`${t.fn} timed out after ${limits.callTimeoutMs} ms. It may still complete: check its effect before retrying it.`);
-    }
-  }
   return async function invoke(ns, fn, args) {
     if (signal.aborted) throw signal.reason;
     const entry = ns ? findByQualifiedName(fns, ns, fn) : findByToolName(fns, fn);
     if (trace.length >= limits.maxCalls) throw new Error(`Call budget exhausted (${limits.maxCalls} calls per run)`);
-    const t = { fn: qualifiedName(entry), method: args?.method, ms: 0, chars: 0, ok: false };
+    const t = { fn: qualifiedName(entry), method: args?.method, ms: 0, chars: 0, ok: false, type: CALL_STATUS.queued };
     trace.push(t);
-    await waitForSlot(t);
+    await limiter.acquire({ onCancel: () => t.type = CALL_STATUS.cancelled });
     const t0 = Date.now();
     try {
-      const r = normalizeResult(await send(entry, args, t), log2);
+      t.type = CALL_STATUS.sent;
+      const raw = await withTimeout(execute({ name: entry.name, arguments: args ?? {} }), limits.callTimeoutMs).catch((err) => {
+        const failure = callFailure(err, t.fn, limits.callTimeoutMs);
+        t.type = failure.type;
+        throw failure.error;
+      });
+      const r = normalizeResult(raw, log2);
       t.chars = r.text?.length ?? 0;
       t.type = r.type ?? "success";
       if (r.spilled) t.spilled = true;
@@ -3955,15 +3960,26 @@ globalThis.callTool = async (name, input = {}) => JSON.parse(await __call('', St
 `;
 var namespaceSetup = (fns) => namespacesOf(fns).map((ns) => `globalThis[${JSON.stringify(ns)}] = __mk(${JSON.stringify(ns)});`).join("\n");
 var wrapProgram = (js) => `(async () => { const __r = await ${js}();
-  const __json = (what, v) => { try { return __stringify(v); } catch (e) { throw new TypeError('run_code could not serialize ' + what + ': ' + e.message); } };
-  const __v = __r === undefined ? null : __r;
-  const __j = __json('the return value', __v);
-  if (__j === undefined) throw new TypeError('run_code can only return JSON values, not a ' + typeof __v);
-  return { v: __j, s: __json('state', globalThis.state ?? {}) };
+  const __json = (v, name, rule) => {
+    let j;
+    try { j = __stringify(v); } catch (e) { throw new TypeError('run_code could not serialize ' + name + ': ' + e.message); }
+    if (j === undefined) throw new TypeError('run_code can only ' + rule + ', not a ' + typeof v);
+    return j;
+  };
+  return { v: __json(__r === undefined ? null : __r, 'the return value', 'return JSON values'), s: __json(globalThis.state ?? {}, 'state', 'keep JSON values in state') };
 })()`;
 var describeError = (e) => typeof e === "object" && e ? `${e.name ?? "Error"}: ${e.message}${e.stack ? `
 ${String(e.stack).split("\n").slice(0, 4).join("\n")}` : ""}` : String(e) || "The script threw an empty value";
-function bindCall(vm, runtime, invoke, { isAlive, deferreds }) {
+function runJobs(vm, runtime, fail) {
+  try {
+    const res = runtime.executePendingJobs();
+    if (res.error) fail(new Error(describeError(vm.dump(res.error))));
+    res.dispose();
+  } catch (err) {
+    fail(err);
+  }
+}
+function bindCall(vm, runtime, invoke, { isAlive, deferreds, fail }) {
   const callFn = vm.newFunction("__call", (nsH, fnH, argsH) => {
     const ns = vm.getString(nsH);
     const fn = vm.getString(fnH);
@@ -3983,7 +3999,7 @@ function bindCall(vm, runtime, invoke, { isAlive, deferreds }) {
     });
     deferred.settled.then(() => {
       deferreds.delete(deferred);
-      if (isAlive()) runtime.executePendingJobs();
+      if (isAlive()) runJobs(vm, runtime, fail);
     });
     return deferred.handle;
   });
@@ -4000,20 +4016,33 @@ function bindLog(vm, logs, limit) {
   vm.setProp(vm.global, "__log", logFn);
   logFn.dispose();
 }
-var abortedBy = (signal) => new Promise((resolve) => signal.aborted ? resolve({ aborted: true }) : signal.addEventListener("abort", () => resolve({ aborted: true }), { once: true }));
-function takeOutcome(vm, res, signal) {
-  if (res.aborted) return { kind: "failed", error: signal.reason.message };
-  if (res.error) {
-    const e = vm.dump(res.error);
-    res.error.dispose();
-    return { kind: "failed", error: describeError(e) };
+var abortedBy = (signal) => new Promise((resolve) => signal.aborted ? resolve({ kind: "aborted" }) : signal.addEventListener("abort", () => resolve({ kind: "aborted" }), { once: true }));
+var race = (settled, signal) => Promise.race([settled.then((result) => ({ kind: "settled", result })), abortedBy(signal)]);
+var failed = (error) => ({ kind: "failed", error });
+function readSettled(vm, result) {
+  if (result.error) {
+    const e = vm.dump(result.error);
+    result.error.dispose();
+    return failed(describeError(e));
   }
-  const read = (key) => vm.getProp(res.value, key).consume((h) => vm.getString(h));
-  const outcome = { kind: "returned", json: read("v"), state: read("s") };
-  res.value.dispose();
-  return outcome;
+  const read = (key) => vm.getProp(result.value, key).consume((h) => vm.getString(h));
+  const returned = { kind: "returned", json: read("v"), state: read("s") };
+  result.value.dispose();
+  return returned;
 }
-async function runProgram(vm, runtime, { js, fns, carried, signal }) {
+function takeOutcome(vm, raced, signal) {
+  switch (raced.kind) {
+    case "aborted":
+      return failed(signal.reason.message);
+    case "settled":
+      if (!signal.aborted) return readSettled(vm, raced.result);
+      (raced.result.value ?? raced.result.error).dispose();
+      return failed(signal.reason.message);
+    default:
+      throw new Error(`Unknown race result: ${raced.kind}`);
+  }
+}
+async function runProgram(vm, runtime, { js, fns, carried, signal, fail }) {
   vm.unwrapResult(vm.evalCode(PRELUDE)).dispose();
   vm.unwrapResult(vm.evalCode(`${namespaceSetup(fns)}
 globalThis.state = JSON.parse(${JSON.stringify(carried.state)});
@@ -4021,8 +4050,8 @@ globalThis.$last = JSON.parse(${JSON.stringify(carried.last)});`)).dispose();
   const promiseHandle = vm.unwrapResult(vm.evalCode(wrapProgram(js), "run_code.js"));
   const settled = vm.resolvePromise(promiseHandle);
   promiseHandle.dispose();
-  runtime.executePendingJobs();
-  return takeOutcome(vm, await Promise.race([settled, abortedBy(signal)]), signal);
+  runJobs(vm, runtime, fail);
+  return takeOutcome(vm, await race(settled, signal), signal);
 }
 function teardown(vm, runtime, deferreds) {
   try {
@@ -4034,23 +4063,26 @@ function teardown(vm, runtime, deferreds) {
     return err;
   }
 }
-async function evaluate(QuickJS, { js, fns, invoke, run, carried, limits, controller }) {
+async function evaluate(QuickJS, { js, fns, invoke, run, carried, limits, controller, endAtDeadline }) {
   const { signal } = controller;
-  const deadline = run.started + limits.wallMs;
+  const fail = (err) => controller.abort(err);
   const runtime = QuickJS.newRuntime();
   runtime.setMemoryLimit(limits.memoryBytes);
   runtime.setMaxStackSize(limits.stackBytes);
-  runtime.setInterruptHandler(() => signal.aborted || Date.now() > deadline);
+  runtime.setInterruptHandler(() => {
+    if (Date.now() > run.deadline) endAtDeadline();
+    return signal.aborted;
+  });
   const vm = runtime.newContext();
   let alive = true;
   const deferreds = /* @__PURE__ */ new Set();
-  bindCall(vm, runtime, invoke, { isAlive: () => alive, deferreds });
+  bindCall(vm, runtime, invoke, { isAlive: () => alive, deferreds, fail });
   bindLog(vm, run.logs, limits.logChars);
   let outcome;
   try {
-    outcome = await runProgram(vm, runtime, { js, fns, carried, signal });
+    outcome = await runProgram(vm, runtime, { js, fns, carried, signal, fail });
   } catch (err) {
-    outcome = { kind: "failed", error: err.message };
+    outcome = failed(err.message);
   }
   controller.abort(new Error("The run ended before this call was sent"));
   alive = false;
@@ -4059,50 +4091,25 @@ async function evaluate(QuickJS, { js, fns, invoke, run, carried, limits, contro
 
 // src/codemode/run-result.mjs
 var MAX_COMPLETED_LISTED = 20;
-var isCancelled = (t) => t.type === "cancelled";
-var isUnfinished = (t) => t.type === void 0;
-var isFailed = (t) => !t.ok && !isCancelled(t) && !isUnfinished(t);
 var countByFunction = (entries) => entries.reduce((counts, t) => ({ ...counts, [t.fn]: (counts[t.fn] ?? 0) + 1 }), {});
 var nonEmpty = (fields) => Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== void 0 && (typeof v !== "object" || Object.keys(v).length)));
-var leftBehind = (run) => nonEmpty({ cancelled: countByFunction(run.trace.filter(isCancelled)), unfinished: countByFunction(run.trace.filter(isUnfinished)) });
+var leftBehind = (run) => ({ cancelled: countByFunction(run.trace.filter(isCancelled)), unfinished: countByFunction(run.trace.filter(isUnfinished)) });
+var withRawResult = (json, rest) => `{"result":${json},${JSON.stringify(rest).slice(1)}`;
 function successText(json, run, { returnChars, truncationHint, warnings }) {
   const truncated = json.length > returnChars ? { totalChars: json.length, hint: truncationHint } : void 0;
   const result = truncated ? JSON.stringify(`${json.slice(0, returnChars)}\u2026`) : json;
-  const failed = run.trace.filter(isFailed).map((t) => `${t.fn}: ${t.type}`);
-  const rest = { ...nonEmpty({ logs: run.logs }), calls: run.trace.length, ...nonEmpty({ failed, truncated }), ...leftBehind(run), ...nonEmpty({ warnings }) };
-  return `{"result":${result},${JSON.stringify(rest).slice(1)}`;
+  const failed2 = run.trace.filter(isFailed).map((t) => `${t.fn}: ${t.type}`);
+  return withRawResult(result, nonEmpty({ logs: run.logs, calls: sentCalls(run.trace).length, failed: failed2, truncated, ...leftBehind(run), warnings }));
 }
 var failureText = (message, run) => JSON.stringify({
   error: message,
   ...nonEmpty({ logs: run.logs }),
-  calls: run.trace.length,
+  calls: sentCalls(run.trace).length,
   completed: run.trace.filter((t) => t.ok).map((t) => t.fn).slice(0, MAX_COMPLETED_LISTED),
-  ...leftBehind(run)
+  ...nonEmpty(leftBehind(run))
 });
 
-// src/codemode/sandbox.mjs
-var CANCELLED = "Run cancelled: Copilot aborted the run_code call";
-var HINT_IN_LAST = "Return a narrower projection; the full value is in $last for the next run.";
-var HINT_NARROWER = "Return a narrower projection.";
-var fitsCarry = (json, limits) => json.length <= limits.carryChars;
-var overLimit = (json, limits) => `${json.length} characters is over the ${limits.carryChars} limit`;
-var carryWarnings = ({ json, state }, limits) => [
-  !fitsCarry(state, limits) && `state not saved: ${overLimit(state, limits)}, so the next run keeps the previous state`,
-  !fitsCarry(json, limits) && `$last not saved: ${overLimit(json, limits)}, so the next run sees $last as null`
-].filter(Boolean);
-function carry(carried, { json, state }, limits) {
-  if (fitsCarry(state, limits)) carried.state = state;
-  carried.last = fitsCarry(json, limits) ? json : "null";
-}
-function watchRun(controller, { cancel, deadline, wallMs }) {
-  const timer = setTimeout(() => controller.abort(new Error(`Wall-clock limit of ${wallMs / 1e3} s reached`)), deadline - Date.now());
-  const onCancel = () => controller.abort(new Error(CANCELLED));
-  cancel?.addEventListener("abort", onCancel, { once: true });
-  return () => {
-    clearTimeout(timer);
-    cancel?.removeEventListener("abort", onCancel);
-  };
-}
+// src/codemode/serial.mjs
 function serialize(fn) {
   let queue = Promise.resolve();
   return (...args) => {
@@ -4112,38 +4119,57 @@ function serialize(fn) {
     return next;
   };
 }
+
+// src/codemode/sandbox.mjs
+var CANCELLED = "Run cancelled: Copilot aborted the run_code call";
+var HINT_IN_LAST = "Return a narrower projection; the full value is in $last for the next run.";
+var HINT_NARROWER = "Return a narrower projection.";
+var fitsCarry = (json, limits) => json.length <= limits.carryChars;
+var overLimit = (json, limits) => `${json.length} characters is over the ${limits.carryChars} limit`;
+function watchRun(controller, { cancel, deadline, endAtDeadline }) {
+  const timer = setTimeout(endAtDeadline, deadline - Date.now());
+  const onCancel = () => controller.abort(new Error(CANCELLED));
+  cancel?.addEventListener("abort", onCancel, { once: true });
+  if (cancel?.aborted) onCancel();
+  return () => {
+    clearTimeout(timer);
+    cancel?.removeEventListener("abort", onCancel);
+  };
+}
+function spentReason(module, teardownError, limits) {
+  if (teardownError) return { teardownError: teardownError.message };
+  const wasmBytes = module.getWasmMemory().buffer.byteLength;
+  return wasmBytes > limits.memoryBytes ? { wasmBytes } : void 0;
+}
 function createSandbox({ catalog: catalog2, shapes: shapes2, execute, record, limits, log: log2 }) {
   let quickjs = newQuickJSWASMModuleFromVariant(src_default);
   const carried = { state: "{}", last: "null" };
   function renewIfSpent(module, teardownError) {
-    if (teardownError) {
-      quickjs = newQuickJSWASMModuleFromVariant(src_default);
-      log2("quickjs module recycled", { teardownError: teardownError.message });
-      return;
-    }
-    const wasmBytes = module.getWasmMemory().buffer.byteLength;
-    if (wasmBytes <= limits.memoryBytes) return;
+    const reason = spentReason(module, teardownError, limits);
+    if (!reason) return;
     quickjs = newQuickJSWASMModuleFromVariant(src_default);
-    log2("quickjs module recycled", { wasmBytes });
+    log2("quickjs module recycled", reason);
   }
   function fail(message, run) {
     const text = failureText(message, run);
     record({ ok: false, run, text, error: message });
     return { textResultForLlm: text, resultType: "failure", error: message };
   }
-  function succeed(returned, run) {
-    carry(carried, returned, limits);
-    const truncationHint = fitsCarry(returned.json, limits) ? HINT_IN_LAST : HINT_NARROWER;
-    const text = successText(returned.json, run, { returnChars: limits.returnChars, truncationHint, warnings: carryWarnings(returned, limits) });
+  function succeed({ json, state }, run) {
+    const keepState = fitsCarry(state, limits);
+    const keepLast = fitsCarry(json, limits);
+    if (keepState) carried.state = state;
+    carried.last = keepLast ? json : "null";
+    const warnings = [
+      !keepState && `state not saved: ${overLimit(state, limits)}, so the next run keeps the previous state`,
+      !keepLast && `$last not saved: ${overLimit(json, limits)}, so the next run sees $last as null`
+    ].filter(Boolean);
+    const text = successText(json, run, { returnChars: limits.returnChars, truncationHint: keepLast ? HINT_IN_LAST : HINT_NARROWER, warnings });
     record({ ok: true, run, text });
     return text;
   }
-  async function runCode({ code }, { signal: cancel } = {}) {
-    const run = { started: Date.now(), trace: [], logs: [] };
-    if (cancel?.aborted) return fail(CANCELLED, run);
+  async function runScript(code, { run, controller, endAtDeadline }) {
     const fns = await catalog2.load();
-    const controller = new AbortController();
-    const invoke = createInvoker({ fns, trace: run.trace, execute, shapes: shapes2, limits, log: log2, signal: controller.signal });
     let js;
     try {
       js = toJs(normalizeCode(code));
@@ -4151,21 +4177,29 @@ function createSandbox({ catalog: catalog2, shapes: shapes2, execute, record, li
       return fail(`Syntax error: ${err.message}`, run);
     }
     const module = await quickjs;
-    const stopWatching = watchRun(controller, { cancel, deadline: run.started + limits.wallMs, wallMs: limits.wallMs });
-    let ended;
+    if (controller.signal.aborted) return fail(controller.signal.reason.message, run);
+    const invoke = createInvoker({ fns, trace: run.trace, execute, shapes: shapes2, limits, log: log2, signal: controller.signal });
+    const { outcome, teardownError } = await evaluate(module, { js, fns, invoke, run, carried, limits, controller, endAtDeadline });
+    renewIfSpent(module, teardownError);
+    switch (outcome.kind) {
+      case "failed":
+        return fail(outcome.error, run);
+      case "returned":
+        return succeed(outcome, run);
+      default:
+        throw new Error(`Unknown run outcome: ${outcome.kind}`);
+    }
+  }
+  async function runCode({ code }, { signal: cancel } = {}) {
+    const started = Date.now();
+    const run = { started, deadline: started + limits.wallMs, trace: [], logs: [] };
+    const controller = new AbortController();
+    const endAtDeadline = () => controller.abort(new Error(`Wall-clock limit of ${limits.wallMs / 1e3} s reached`));
+    const stopWatching = watchRun(controller, { cancel, deadline: run.deadline, endAtDeadline });
     try {
-      ended = await evaluate(module, { js, fns, invoke, run, carried, limits, controller });
+      return await runScript(code, { run, controller, endAtDeadline });
     } finally {
       stopWatching();
-    }
-    renewIfSpent(module, ended.teardownError);
-    switch (ended.outcome.kind) {
-      case "failed":
-        return fail(ended.outcome.error, run);
-      case "returned":
-        return succeed(ended.outcome, run);
-      default:
-        throw new Error(`Unknown run outcome: ${ended.outcome.kind}`);
     }
   }
   return { runCode: serialize(runCode) };
