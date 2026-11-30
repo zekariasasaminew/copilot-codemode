@@ -40,22 +40,13 @@ const sandbox = createSandbox({
   log,
 });
 
-// ---------------------------------------------------------------- registration
 // Declarations live in extension.json so Copilot can advertise the tools before this
 // process starts; registering the same objects here keeps the two from drifting.
 // run_code itself skips Copilot's prompt: it has no effects of its own, and every inner
-// call it makes goes through Copilot's permission rules, prompts and hooks. Runs are
-// serialized so parallel calls cannot race on `state` and `$last`.
-let queue = Promise.resolve();
-const serialized = (fn) => (args) => {
-  const run = queue.then(() => fn(args));
-  queue = run.catch(() => {});
-  return run;
-};
-
+// call it makes goes through Copilot's permission rules, prompts and hooks.
 const manifest = JSON.parse(readFileSync(path.join(here, 'extension.json'), 'utf8'));
 const handlers = {
-  run_code: serialized(async (args) => sandbox.runCode(args ?? {})),
+  run_code: (args) => sandbox.runCode(args ?? {}),
   search_functions: async (args) => searchFunctions(await catalog.load(), shapes, args ?? {}),
 };
 

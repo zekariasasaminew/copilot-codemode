@@ -50,9 +50,9 @@ function createFakeSession({ tools, sessionId }) {
   return { session, calls };
 }
 
-// Sets the extension's environment for the duration of `load`: the given variables, and no
-// other CODEMODE_* variable from the developer's shell.
-async function withEnv(vars, load) {
+// Runs `load` with the given variables set, and no other CODEMODE_* variable from the
+// developer's shell.
+async function withEnv(load, { vars }) {
   const saved = Object.fromEntries(Object.keys(process.env).filter((k) => k.startsWith('CODEMODE_')).map((k) => [k, process.env[k]]));
   for (const k of Object.keys(saved)) delete process.env[k];
   Object.assign(process.env, vars);
@@ -80,7 +80,7 @@ export async function loadExtension({ tools = [] } = {}) {
     handlers = new Map(config.tools.map((t) => [t.name, t.handler]));
     return host.session;
   });
-  await withEnv({ CODEMODE_DATA_DIR: dataDir }, () => import(`${BUNDLE}?load=${load}`));
+  await withEnv(() => import(`${BUNDLE}?load=${load}`), { vars: { CODEMODE_DATA_DIR: dataDir } });
   let toolCalls = 0;
   const call = (name, args) => handlers.get(name)(args, { sessionId: host.session.sessionId, toolCallId: `call-${++toolCalls}`, toolName: name, arguments: args });
   return {

@@ -4,6 +4,10 @@ import { oneLine } from './text.mjs';
 
 // TypeScript declarations for search_functions, built from each tool's JSON schema and
 // the return shapes learned so far.
+const DEFAULT_LIMIT = 6;
+const MAX_LIMIT = 20;
+const DESCRIPTION_CHARS = 400;
+const PARAM_NOTE_CHARS = 300;
 
 function objectType(schema, depth) {
   const props = schema.properties ?? {};
@@ -13,7 +17,7 @@ function objectType(schema, depth) {
   const pad = '  '.repeat(depth);
   const lines = keys.map((k) => {
     const p = props[k] ?? {};
-    const notes = [p.description && oneLine(p.description, 300), p.default !== undefined && `default ${JSON.stringify(p.default)}`].filter(Boolean).join('; ');
+    const notes = [p.description && oneLine(p.description, PARAM_NOTE_CHARS), p.default !== undefined && `default ${JSON.stringify(p.default)}`].filter(Boolean).join('; ');
     return `${notes ? `${pad}/** ${notes} */\n` : ''}${pad}${propertyKey(k)}${required.has(k) ? '' : '?'}: ${tsType(p, depth + 1)};`;
   });
   return `{\n${lines.join('\n')}\n${'  '.repeat(depth - 1)}}`;
@@ -47,7 +51,7 @@ function declaration(f, learned) {
   const key = qualifiedName(f);
   const returns = learned.returns ?? 'unknown';
   const methodNotes = learned.byMethod.map(({ method, shape }) => ` * returns when method=${method}: ${shape}`).join('\n');
-  const doc = `/**\n * ${oneLine(f.description, 400)}${methodNotes ? `\n${methodNotes}` : ''}${returns === 'unknown' && !learned.byMethod.length ? '\n * Return shape not learned yet: inspect a small sample first.' : ''}\n */`;
+  const doc = `/**\n * ${oneLine(f.description, DESCRIPTION_CHARS)}${methodNotes ? `\n${methodNotes}` : ''}${returns === 'unknown' && !learned.byMethod.length ? '\n * Return shape not learned yet: inspect a small sample first.' : ''}\n */`;
   return `${doc}\n${key}(input: ${tsType(f.schema, 1)}): Promise<${returns}>;`;
 }
 
@@ -72,7 +76,7 @@ function relevance(f, queryWords) {
   return queryWords.reduce((s, w) => s + (name.has(w) ? 3 : 0) + (desc.has(w) ? 1 : 0) + (params.has(w) ? 0.5 : 0), 0);
 }
 
-export function searchFunctions(catalogFns, shapes, { query = '', limit = 6 } = {}) {
+export function searchFunctions(catalogFns, shapes, { query = '', limit = DEFAULT_LIMIT } = {}) {
   const fns = [...catalogFns.values()];
   const header = namespaceHeader(fns);
   const q = words(query);
@@ -81,7 +85,7 @@ export function searchFunctions(catalogFns, shapes, { query = '', limit = 6 } = 
     .map((f) => ({ f, score: relevance(f, q) }))
     .filter((x) => x.score > 0)
     .sort((a, b) => b.score - a.score)
-    .slice(0, Math.min(Math.max(Number(limit) || 6, 1), 20));
+    .slice(0, Math.min(Math.max(Number(limit) || DEFAULT_LIMIT, 1), MAX_LIMIT));
   if (!matches.length) return `${header}\n// No match for "${query}". Try other words.`;
   return `${header}\n\n${matches.map(({ f }) => declaration(f, shapes.of(qualifiedName(f)))).join('\n\n')}`;
 }

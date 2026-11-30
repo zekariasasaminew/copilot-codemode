@@ -5,6 +5,8 @@ import { normalizeResult } from './tool-result.mjs';
 
 // Host side of one run's tool calls: lookup, call budget, concurrency, per-call timeout,
 // and the trace entry the ledger records for each call.
+const MAX_SIBLINGS_LISTED = 40;
+const ERROR_EXCERPT_CHARS = 1500;
 
 function createLimiter(concurrency) {
   let active = 0;
@@ -21,7 +23,7 @@ function findFunction(fns, ns, fn) {
   const entry = qualified ? fns.get(qualified) : [...fns.values()].find((f) => f.name === fn);
   if (entry) return entry;
   const same = [...fns.values()].filter((f) => f.ns === ns).map((f) => f.fn);
-  throw new Error(`Unknown function ${qualified ?? fn}.${same.length ? ` ${ns} has: ${same.slice(0, 40).join(', ')}` : ` Namespaces: ${namespacesOf(fns).join(', ')}`}`);
+  throw new Error(`Unknown function ${qualified ?? fn}.${same.length ? ` ${ns} has: ${same.slice(0, MAX_SIBLINGS_LISTED).join(', ')}` : ` Namespaces: ${namespacesOf(fns).join(', ')}`}`);
 }
 
 const withTimeout = (promise, ms) =>
@@ -54,7 +56,7 @@ export function createInvoker({ fns, trace, execute, shapes, limits, log }) {
       t.chars = r.text?.length ?? 0;
       t.type = r.type ?? 'success';
       if (r.spilled) t.spilled = true;
-      if (!r.ok) throw new Error(`${t.fn} ${r.type ?? 'failed'}: ${oneLine(r.error || r.text, 1500)}`);
+      if (!r.ok) throw new Error(`${t.fn} ${r.type ?? 'failed'}: ${oneLine(r.error || r.text, ERROR_EXCERPT_CHARS)}`);
       t.ok = true;
       const value = parseJson(r.text);
       shapes.learn(t.fn, args, value);

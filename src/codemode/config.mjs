@@ -1,7 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 
-// Everything the extension reads from the environment, read once at start-up.
+// The extension's data files and limits; some limits can be overridden from the environment.
 export function readConfig(env) {
   const dataDir = env.CODEMODE_DATA_DIR || path.join(env.COPILOT_HOME || path.join(os.homedir(), '.copilot'), 'codemode');
   return {

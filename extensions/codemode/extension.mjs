@@ -3766,12 +3766,13 @@ function readConfig(env) {
 
 // src/codemode/ledger.mjs
 import { appendFileSync } from "node:fs";
+var RETURNED_EXCERPT_CHARS = 4e3;
 function createLedger({ file, currentSessionId }) {
   return function record({ ok, started, trace, returnedChars, error, returned }) {
     const keptChars = trace.reduce((n, t) => n + t.chars, 0);
     appendFileSync(
       file,
-      `${JSON.stringify({ at: new Date(started).toISOString(), session: currentSessionId(), ok, ms: Date.now() - started, calls: trace.length, keptChars, returnedChars, error, returned: returned?.slice(0, 4e3), trace })}
+      `${JSON.stringify({ at: new Date(started).toISOString(), session: currentSessionId(), ok, ms: Date.now() - started, calls: trace.length, keptChars, returnedChars, error, returned: returned?.slice(0, RETURNED_EXCERPT_CHARS), trace })}
 `
     );
   };
@@ -3838,6 +3839,8 @@ function normalizeResult(res, log2) {
 }
 
 // src/codemode/invoke.mjs
+var MAX_SIBLINGS_LISTED = 40;
+var ERROR_EXCERPT_CHARS = 1500;
 function createLimiter(concurrency) {
   let active = 0;
   const waiting = [];
@@ -3851,7 +3854,7 @@ function findFunction(fns, ns, fn) {
   const entry = qualified ? fns.get(qualified) : [...fns.values()].find((f) => f.name === fn);
   if (entry) return entry;
   const same = [...fns.values()].filter((f) => f.ns === ns).map((f) => f.fn);
-  throw new Error(`Unknown function ${qualified ?? fn}.${same.length ? ` ${ns} has: ${same.slice(0, 40).join(", ")}` : ` Namespaces: ${namespacesOf(fns).join(", ")}`}`);
+  throw new Error(`Unknown function ${qualified ?? fn}.${same.length ? ` ${ns} has: ${same.slice(0, MAX_SIBLINGS_LISTED).join(", ")}` : ` Namespaces: ${namespacesOf(fns).join(", ")}`}`);
 }
 var withTimeout = (promise, ms) => Promise.race([
   promise,
@@ -3880,7 +3883,7 @@ function createInvoker({ fns, trace, execute, shapes: shapes2, limits, log: log2
       t.chars = r.text?.length ?? 0;
       t.type = r.type ?? "success";
       if (r.spilled) t.spilled = true;
-      if (!r.ok) throw new Error(`${t.fn} ${r.type ?? "failed"}: ${oneLine(r.error || r.text, 1500)}`);
+      if (!r.ok) throw new Error(`${t.fn} ${r.type ?? "failed"}: ${oneLine(r.error || r.text, ERROR_EXCERPT_CHARS)}`);
       t.ok = true;
       const value = parseJson(r.text);
       shapes2.learn(t.fn, args, value);
@@ -3910,6 +3913,7 @@ ${body}
 }
 
 // src/codemode/sandbox.mjs
+var MAX_COMPLETED_LISTED = 20;
 var PRELUDE = `
 const __mk = (ns) => new Proxy({}, { get: (_, fn) => (typeof fn !== 'string' || fn === 'then') ? undefined
   : async (input = {}) => JSON.parse(await __call(ns, fn, JSON.stringify(input ?? {}))) });
@@ -3954,7 +3958,7 @@ function bindLog(vm, logs, limit) {
   vm.setProp(vm.global, "__log", logFn);
   logFn.dispose();
 }
-function readOutcome(vm, res, limits) {
+function takeOutcome(vm, res, limits) {
   if (res.timeout) return { error: `Wall-clock limit of ${limits.wallMs / 1e3} s reached` };
   if (res.error) {
     const e = vm.dump(res.error);
@@ -3974,9 +3978,13 @@ globalThis.$last = ${carried.last};`)).dispose();
   const settled = vm.resolvePromise(promiseHandle);
   promiseHandle.dispose();
   runtime.executePendingJobs();
-  const outcome = readOutcome(vm, await Promise.race([settled, sleep(limits.wallMs).then(() => ({ timeout: true }))]), limits);
+  return takeOutcome(vm, await Promise.race([settled, sleep(limits.wallMs).then(() => ({ timeout: true }))]), limits);
+}
+function carryState(carried, outcome, limits) {
   if (outcome.state !== void 0 && outcome.state.length <= limits.carryChars) carried.state = outcome.state;
-  return outcome;
+}
+function carryLast(carried, full, limits) {
+  carried.last = full.length <= limits.carryChars ? full : "null";
 }
 async function evaluate(QuickJS, js, { fns, invoke, run, carried, limits }) {
   const runtime = QuickJS.newRuntime();
@@ -3988,7 +3996,9 @@ async function evaluate(QuickJS, js, { fns, invoke, run, carried, limits }) {
   bindCall(vm, runtime, invoke, () => alive);
   bindLog(vm, run.logs, limits.logChars);
   try {
-    return await runProgram(vm, runtime, { js, fns, carried, limits });
+    const outcome = await runProgram(vm, runtime, { js, fns, carried, limits });
+    carryState(carried, outcome, limits);
+    return outcome;
   } catch (err) {
     return { error: err.message };
   } finally {
@@ -4008,7 +4018,16 @@ function successText(value, full, run, limits) {
   const failed = run.trace.filter((t) => !t.ok).map((t) => `${t.fn}: ${t.type ?? "error"}`);
   return JSON.stringify({ result, ...logsOf(run), calls: run.trace.length, ...failed.length ? { failed } : {}, ...truncated ? { truncated } : {} });
 }
-var failureText = (message, run) => JSON.stringify({ error: message, ...logsOf(run), calls: run.trace.length, completed: run.trace.filter((t) => t.ok).map((t) => t.fn).slice(0, 20) });
+var failureText = (message, run) => JSON.stringify({ error: message, ...logsOf(run), calls: run.trace.length, completed: run.trace.filter((t) => t.ok).map((t) => t.fn).slice(0, MAX_COMPLETED_LISTED) });
+function serialize(fn) {
+  let queue = Promise.resolve();
+  return (args) => {
+    const run = queue.then(() => fn(args));
+    queue = run.catch(() => {
+    });
+    return run;
+  };
+}
 function createSandbox({ catalog: catalog2, shapes: shapes2, execute, record, limits, log: log2 }) {
   const quickjs = newQuickJSWASMModuleFromVariant(src_default);
   const carried = { state: "{}", last: "null" };
@@ -4030,15 +4049,19 @@ function createSandbox({ catalog: catalog2, shapes: shapes2, execute, record, li
     const { value, error } = await evaluate(await quickjs, js, { fns, invoke, run, carried, limits });
     if (error) return fail(error, run);
     const full = JSON.stringify(value);
-    carried.last = full.length <= limits.carryChars ? full : "null";
+    carryLast(carried, full, limits);
     const text = successText(value, full, run, limits);
     record({ ok: true, started: run.started, trace: run.trace, returnedChars: text.length, returned: text });
     return text;
   }
-  return { runCode };
+  return { runCode: serialize(runCode) };
 }
 
 // src/codemode/search.mjs
+var DEFAULT_LIMIT = 6;
+var MAX_LIMIT = 20;
+var DESCRIPTION_CHARS = 400;
+var PARAM_NOTE_CHARS = 300;
 function objectType(schema, depth) {
   const props = schema.properties ?? {};
   const keys = Object.keys(props);
@@ -4047,7 +4070,7 @@ function objectType(schema, depth) {
   const pad = "  ".repeat(depth);
   const lines = keys.map((k) => {
     const p = props[k] ?? {};
-    const notes = [p.description && oneLine(p.description, 300), p.default !== void 0 && `default ${JSON.stringify(p.default)}`].filter(Boolean).join("; ");
+    const notes = [p.description && oneLine(p.description, PARAM_NOTE_CHARS), p.default !== void 0 && `default ${JSON.stringify(p.default)}`].filter(Boolean).join("; ");
     return `${notes ? `${pad}/** ${notes} */
 ` : ""}${pad}${propertyKey(k)}${required.has(k) ? "" : "?"}: ${tsType(p, depth + 1)};`;
   });
@@ -4083,7 +4106,7 @@ function declaration(f, learned) {
   const returns = learned.returns ?? "unknown";
   const methodNotes = learned.byMethod.map(({ method, shape }) => ` * returns when method=${method}: ${shape}`).join("\n");
   const doc = `/**
- * ${oneLine(f.description, 400)}${methodNotes ? `
+ * ${oneLine(f.description, DESCRIPTION_CHARS)}${methodNotes ? `
 ${methodNotes}` : ""}${returns === "unknown" && !learned.byMethod.length ? "\n * Return shape not learned yet: inspect a small sample first." : ""}
  */`;
   return `${doc}
@@ -4101,13 +4124,13 @@ function relevance(f, queryWords) {
   const params = new Set(words(Object.keys(f.schema?.properties ?? {}).join(" ")));
   return queryWords.reduce((s, w) => s + (name.has(w) ? 3 : 0) + (desc.has(w) ? 1 : 0) + (params.has(w) ? 0.5 : 0), 0);
 }
-function searchFunctions(catalogFns, shapes2, { query = "", limit = 6 } = {}) {
+function searchFunctions(catalogFns, shapes2, { query = "", limit = DEFAULT_LIMIT } = {}) {
   const fns = [...catalogFns.values()];
   const header = namespaceHeader(fns);
   const q = words(query);
   if (!q.length) return `${header}
 // Pass a query such as "list pull requests" to get signatures.`;
-  const matches = fns.map((f) => ({ f, score: relevance(f, q) })).filter((x) => x.score > 0).sort((a, b) => b.score - a.score).slice(0, Math.min(Math.max(Number(limit) || 6, 1), 20));
+  const matches = fns.map((f) => ({ f, score: relevance(f, q) })).filter((x) => x.score > 0).sort((a, b) => b.score - a.score).slice(0, Math.min(Math.max(Number(limit) || DEFAULT_LIMIT, 1), MAX_LIMIT));
   if (!matches.length) return `${header}
 // No match for "${query}". Try other words.`;
   return `${header}
@@ -4171,16 +4194,9 @@ var sandbox = createSandbox({
   limits: config.limits,
   log
 });
-var queue = Promise.resolve();
-var serialized = (fn) => (args) => {
-  const run = queue.then(() => fn(args));
-  queue = run.catch(() => {
-  });
-  return run;
-};
 var manifest = JSON.parse(readFileSync3(path3.join(here, "extension.json"), "utf8"));
 var handlers = {
-  run_code: serialized(async (args) => sandbox.runCode(args ?? {})),
+  run_code: (args) => sandbox.runCode(args ?? {}),
   search_functions: async (args) => searchFunctions(await catalog.load(), shapes, args ?? {})
 };
 session = await sdk.joinSession({

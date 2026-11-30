@@ -70,7 +70,24 @@ describe('run_code', () => {
     assert.equal(out.result, 42);
   });
 
-  it('should record the counters the savings report reads in the ledger', async () => {
+  it('should expose the previous result as $last', async () => {
+    const ext = await loadProbe();
+    await ext.runCode('return [1, 2, 3];');
+
+    const out = await ext.runCode('return $last.length;');
+
+    assert.equal(out.result, 3);
+  });
+
+  it('should truncate a result over the return limit and point to $last', async () => {
+    const ext = await loadProbe();
+
+    const out = await ext.runCode("return 'x'.repeat(30000);");
+
+    assert.deepEqual(out.truncated, { totalChars: 30002, hint: 'Return a narrower projection; the full value is in $last for the next run.' });
+  });
+
+  it("should record call totals and each call's size in the ledger", async () => {
     const ext = await loadProbe();
 
     await ext.runCode('const items = await probe.list_items({});\nreturn items.map((i) => i.owner);');

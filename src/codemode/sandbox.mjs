@@ -5,6 +5,8 @@ import { createInvoker } from './invoke.mjs';
 import { normalizeCode, toJs } from './normalize.mjs';
 import { sleep } from './timing.mjs';
 
+const MAX_COMPLETED_LISTED = 20;
+
 const PRELUDE = `
 const __mk = (ns) => new Proxy({}, { get: (_, fn) => (typeof fn !== 'string' || fn === 'then') ? undefined
   : async (input = {}) => JSON.parse(await __call(ns, fn, JSON.stringify(input ?? {}))) });
@@ -60,7 +62,8 @@ function bindLog(vm, logs, limit) {
 }
 
 // The script's settled promise as { error } or { value, state }, with `state` as JSON text.
-function readOutcome(vm, res, limits) {
+// Disposes the promise's result handle.
+function takeOutcome(vm, res, limits) {
   if (res.timeout) return { error: `Wall-clock limit of ${limits.wallMs / 1000} s reached` };
   if (res.error) {
     const e = vm.dump(res.error);
@@ -79,9 +82,16 @@ async function runProgram(vm, runtime, { js, fns, carried, limits }) {
   const settled = vm.resolvePromise(promiseHandle);
   promiseHandle.dispose();
   runtime.executePendingJobs();
-  const outcome = readOutcome(vm, await Promise.race([settled, sleep(limits.wallMs).then(() => ({ timeout: true }))]), limits);
+  return takeOutcome(vm, await Promise.race([settled, sleep(limits.wallMs).then(() => ({ timeout: true }))]), limits);
+}
+
+// `state` and `$last` as the next run sees them; a value over the carry limit is not kept.
+function carryState(carried, outcome, limits) {
   if (outcome.state !== undefined && outcome.state.length <= limits.carryChars) carried.state = outcome.state;
-  return outcome;
+}
+
+function carryLast(carried, full, limits) {
+  carried.last = full.length <= limits.carryChars ? full : 'null';
 }
 
 // Runs `js` in a fresh QuickJS runtime and context, disposed when the script settles.
@@ -95,7 +105,10 @@ async function evaluate(QuickJS, js, { fns, invoke, run, carried, limits }) {
   bindCall(vm, runtime, invoke, () => alive);
   bindLog(vm, run.logs, limits.logChars);
   try {
-    return await runProgram(vm, runtime, { js, fns, carried, limits });
+    const outcome = await runProgram(vm, runtime, { js, fns, carried, limits });
+    // Before teardown, so `state` is kept even when disposing the runtime throws.
+    carryState(carried, outcome, limits);
+    return outcome;
   } catch (err) {
     return { error: err.message };
   } finally {
@@ -120,10 +133,21 @@ function successText(value, full, run, limits) {
 }
 
 const failureText = (message, run) =>
-  JSON.stringify({ error: message, ...logsOf(run), calls: run.trace.length, completed: run.trace.filter((t) => t.ok).map((t) => t.fn).slice(0, 20) });
+  JSON.stringify({ error: message, ...logsOf(run), calls: run.trace.length, completed: run.trace.filter((t) => t.ok).map((t) => t.fn).slice(0, MAX_COMPLETED_LISTED) });
+
+// Calls `fn` one at a time, in call order, whatever each call's outcome.
+function serialize(fn) {
+  let queue = Promise.resolve();
+  return (args) => {
+    const run = queue.then(() => fn(args));
+    queue = run.catch(() => {});
+    return run;
+  };
+}
 
 // Runs scripts, each in a fresh QuickJS context. `state` and `$last` carry over between
-// runs; `record` appends each run to the ledger.
+// runs, so runs are serialized: parallel calls cannot race on them. `record` appends each
+// run to the ledger.
 export function createSandbox({ catalog, shapes, execute, record, limits, log }) {
   const quickjs = newQuickJSWASMModuleFromVariant(variant);
   const carried = { state: '{}', last: 'null' };
@@ -147,11 +171,11 @@ export function createSandbox({ catalog, shapes, execute, record, limits, log })
     const { value, error } = await evaluate(await quickjs, js, { fns, invoke, run, carried, limits });
     if (error) return fail(error, run);
     const full = JSON.stringify(value);
-    carried.last = full.length <= limits.carryChars ? full : 'null';
+    carryLast(carried, full, limits);
     const text = successText(value, full, run, limits);
     record({ ok: true, started: run.started, trace: run.trace, returnedChars: text.length, returned: text });
     return text;
   }
 
-  return { runCode };
+  return { runCode: serialize(runCode) };
 }
