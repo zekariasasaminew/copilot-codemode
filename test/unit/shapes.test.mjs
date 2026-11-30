@@ -96,6 +96,19 @@ describe('learned shapes per method', () => {
     assert.deepEqual(methodNotes(out), []);
   });
 
+  it('should show a later session a listed method shape learned next to 20 unlisted ones', async () => {
+    const dataDir = tempDataDir();
+    const unlisted = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`db.query#old${i}`, '{ rows: number[] }']));
+    writeFileSync(dataFiles(dataDir).shapes, JSON.stringify(unlisted));
+    const first = await loadExtension({ tools: [listedMethodQuery(['select'])], dataDir });
+    await first.runCode("return await db.query({ method: 'select' });");
+    const later = await loadExtension({ tools: [listedMethodQuery(['select'])], dataDir });
+
+    const out = await later.searchFunctions({ query: 'query' });
+
+    assert.deepEqual(methodNotes(out), [' * returns when method=select: { rows: number[] }']);
+  });
+
   it('should keep at most 20 method shapes per function', async () => {
     const methods = Array.from({ length: 30 }, (_, i) => `m${i}`);
     const ext = await loadExtension({ tools: [listedMethodQuery(methods)] });
@@ -121,6 +134,7 @@ describe('shapes.json on disk', () => {
   it('should log that an unreadable shapes.json was ignored', async () => {
     const dataDir = tempDataDir();
     writeFileSync(dataFiles(dataDir).shapes, '{"tracker.list_labels": "{ na');
+
     const ext = await loadExtension({ tools: [listLabels({})], dataDir });
 
     assert.match(ext.extensionLog(), / shapes unreadable, starting empty /);

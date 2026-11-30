@@ -4534,7 +4534,8 @@ function saveShapes(file, shapes2, log2) {
 }
 function createShapeStore({ file, log: log2 }) {
   const shapes2 = loadShapes(file, log2);
-  const listedMethodKeys = (f) => methodKeysOf(shapes2, qualifiedName(f)).filter((k) => shapeMethod(f.schema, methodOfKey(k)) !== void 0);
+  const isListed = (f, key) => shapeMethod(f.schema, methodOfKey(key)) !== void 0;
+  const listedMethodKeys = (f) => methodKeysOf(shapes2, qualifiedName(f)).filter((k) => isListed(f, k));
   function learn(f, args, value) {
     if (value === void 0 || typeof value === "string") return;
     const method = shapeMethod(f.schema, args?.method);
@@ -4542,6 +4543,7 @@ function createShapeStore({ file, log: log2 }) {
     const shape = shapeOf(value);
     if (shapes2[key] === shape) return;
     if (!(key in shapes2) && method !== void 0 && listedMethodKeys(f).length >= MAX_METHODS_PER_FUNCTION) return;
+    for (const k of methodKeysOf(shapes2, qualifiedName(f))) if (!isListed(f, k)) delete shapes2[k];
     shapes2[key] = shape;
     saveShapes(file, shapes2, log2);
   }

@@ -120,17 +120,15 @@ async function loadBundle(outfile, { tools, env, metadataDelayMs, history = [], 
   return { host, joined, dataDir };
 }
 
-export async function loadExtension({ tools = [], env = {}, metadataDelayMs = 0, history = [], dataDir } = {}) {
-  const loaded = await loadBundle(BUNDLES.codemode.outfile, { tools, env, metadataDelayMs, history, dataDir });
-  const { host, joined } = loaded;
+export async function loadExtension({ tools = [], env = {}, metadataDelayMs = 0, history = [], dataDir: requestedDir } = {}) {
+  const { host, joined, dataDir } = await loadBundle(BUNDLES.codemode.outfile, { tools, env, metadataDelayMs, history, dataDir: requestedDir });
   const handlers = new Map(joined.tools.map((t) => [t.name, t.handler]));
   let toolCalls = 0;
   // Each call gets the id call-<n>; `signal` and `agentId` are passed in the invocation.
   const call = (name, { args, signal, agentId }) =>
     handlers.get(name)(args, { sessionId: host.session.sessionId, toolCallId: `call-${++toolCalls}`, toolName: name, arguments: args, signal, agentId });
-  const files = dataFiles(loaded.dataDir);
+  const files = dataFiles(dataDir);
   return {
-    dataDir: loaded.dataDir,
     files,
     calls: host.calls,
     callsStartedAfter: (time) => host.calls.filter((c) => c.startedAt > time),

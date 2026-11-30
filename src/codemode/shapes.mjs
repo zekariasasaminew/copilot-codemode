@@ -90,9 +90,12 @@ function saveShapes(file, shapes, log) {
 }
 
 // `learn` and `of` take a catalog function, whose schema decides which method keys count.
+// learn drops the function's method keys the schema no longer lists, so that keepValid's
+// cap, which cannot see the schema, keeps the listed ones.
 export function createShapeStore({ file, log }) {
   const shapes = loadShapes(file, log);
-  const listedMethodKeys = (f) => methodKeysOf(shapes, qualifiedName(f)).filter((k) => shapeMethod(f.schema, methodOfKey(k)) !== undefined);
+  const isListed = (f, key) => shapeMethod(f.schema, methodOfKey(key)) !== undefined;
+  const listedMethodKeys = (f) => methodKeysOf(shapes, qualifiedName(f)).filter((k) => isListed(f, k));
 
   function learn(f, args, value) {
     if (value === undefined || typeof value === 'string') return;
@@ -101,6 +104,7 @@ export function createShapeStore({ file, log }) {
     const shape = shapeOf(value);
     if (shapes[key] === shape) return;
     if (!(key in shapes) && method !== undefined && listedMethodKeys(f).length >= MAX_METHODS_PER_FUNCTION) return;
+    for (const k of methodKeysOf(shapes, qualifiedName(f))) if (!isListed(f, k)) delete shapes[k];
     shapes[key] = shape;
     saveShapes(file, shapes, log);
   }
