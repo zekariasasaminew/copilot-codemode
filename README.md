@@ -30,7 +30,7 @@ When a CLI can answer in one shell command, models use it and code mode stays ou
 ## Install
 
 ```sh
-copilot plugin marketplace add zekariasasaminew/copilot-codemode#v0.2.1
+copilot plugin marketplace add zekariasasaminew/copilot-codemode#v0.3.0
 copilot plugin install copilot-codemode@copilot-codemode
 ```
 
