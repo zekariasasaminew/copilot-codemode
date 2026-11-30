@@ -38,6 +38,7 @@ var turnOf = (input) => {
   if (!turns.has(key)) turns.set(key, { counts: /* @__PURE__ */ new Map(), total: 0, nudged: false });
   return turns.get(key);
 };
+var isInnerCall = (toolCallId) => toolCallId.includes("/") || toolCallId.startsWith("direct-");
 var hooks = {
   onUserPromptSubmitted: async (input) => {
     turns.delete(input.agentId ?? "root");
@@ -47,7 +48,7 @@ var hooks = {
     return { additionalContext: INTRO };
   },
   onPreToolUse: async (input) => {
-    if (OFF || String(input.toolCallId ?? "").startsWith("direct-")) return;
+    if (OFF || isInnerCall(String(input.toolCallId ?? ""))) return;
     const fn = await isMcp(input.toolName);
     if (!fn) return;
     const turn = turnOf(input);

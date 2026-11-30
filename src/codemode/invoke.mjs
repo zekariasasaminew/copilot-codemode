@@ -79,20 +79,23 @@ function parseJson(text) {
   }
 }
 
-export function createInvoker({ fns, trace, execute, shapes, limits, log, signal }) {
+export function createInvoker({ fns, trace, execute, shapes, limits, log, signal, callId }) {
   const limiter = createLimiter(limits.concurrency, signal);
+  // Inner call n of run_code call X has the id X/n, so hooks, permission prompts and the
+  // ledger can tie it to the script that made it.
+  const innerCallId = (n) => (callId === undefined ? undefined : `${callId}/${n}`);
   return async function invoke(ns, fn, args) {
     if (signal.aborted) throw signal.reason;
     // `ns` is empty when the script used callTool(name).
     const entry = ns ? findByQualifiedName(fns, ns, fn) : findByToolName(fns, fn);
     if (trace.length >= limits.maxCalls) throw new Error(`Call budget exhausted (${limits.maxCalls} calls per run)`);
-    const t = { fn: qualifiedName(entry), method: args?.method, ms: 0, chars: 0, ok: false, type: CALL_STATUS.queued };
+    const t = { fn: qualifiedName(entry), toolCallId: innerCallId(trace.length + 1), method: args?.method, ms: 0, chars: 0, ok: false, type: CALL_STATUS.queued };
     trace.push(t);
     await limiter.acquire({ onCancel: () => (t.type = CALL_STATUS.cancelled) });
     const t0 = Date.now();
     try {
       t.type = CALL_STATUS.sent;
-      const raw = await withTimeout(execute({ name: entry.name, arguments: args ?? {} }), limits.callTimeoutMs).catch((err) => {
+      const raw = await withTimeout(execute({ name: entry.name, arguments: args ?? {}, toolCallId: t.toolCallId }), limits.callTimeoutMs).catch((err) => {
         const failure = callFailure(err, t.fn, limits.callTimeoutMs);
         t.type = failure.type;
         throw failure.error;

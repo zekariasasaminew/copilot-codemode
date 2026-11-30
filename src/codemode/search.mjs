@@ -62,10 +62,12 @@ const words = (s) =>
     .split(/[^a-z0-9]+/)
     .filter((w) => w.length > 1);
 
+// Each namespace with its function count, and its server when the name differs from it.
 function namespaceHeader(fns) {
-  const counts = {};
-  for (const f of fns) counts[f.ns] = (counts[f.ns] ?? 0) + 1;
-  return `// Namespaces: ${Object.entries(counts).map(([ns, n]) => `${ns} (${n})`).join(', ')}`;
+  const namespaces = new Map();
+  for (const f of fns) namespaces.set(f.ns, { count: (namespaces.get(f.ns)?.count ?? 0) + 1, server: f.server });
+  const label = ([ns, { count, server }]) => (server && server !== ns ? `${ns} (${count}, server "${server}")` : `${ns} (${count})`);
+  return `// Namespaces: ${[...namespaces].map(label).join(', ')}`;
 }
 
 // Name matches count most, then description, then parameter names.

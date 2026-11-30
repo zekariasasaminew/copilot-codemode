@@ -48,6 +48,10 @@ const turnOf = (input) => {
   return turns.get(key);
 };
 
+// Calls made from inside run_code: their id is <run_code call id>/<n>, or direct-<tool> on
+// runtimes before code mode passed its own ids.
+const isInnerCall = (toolCallId) => toolCallId.includes('/') || toolCallId.startsWith('direct-');
+
 const hooks = {
   onUserPromptSubmitted: async (input) => {
     turns.delete(input.agentId ?? 'root');
@@ -57,8 +61,7 @@ const hooks = {
     return { additionalContext: INTRO };
   },
   onPreToolUse: async (input) => {
-    // Calls made from inside run_code arrive with a synthetic "direct-<tool>" call id.
-    if (OFF || String(input.toolCallId ?? '').startsWith('direct-')) return;
+    if (OFF || isInnerCall(String(input.toolCallId ?? ''))) return;
     const fn = await isMcp(input.toolName);
     if (!fn) return;
     const turn = turnOf(input);
