@@ -1,0 +1,151 @@
+import variant from '@jitl/quickjs-singlefile-mjs-release-sync';
+import { newQuickJSWASMModuleFromVariant, shouldInterruptAfterDeadline } from 'quickjs-emscripten-core';
+import { createInvoker } from './invoke.mjs';
+import { normalizeCode, toJs } from './normalize.mjs';
+import { sleep } from './util.mjs';
+
+const PRELUDE = `
+const __mk = (ns) => new Proxy({}, { get: (_, fn) => (typeof fn !== 'string' || fn === 'then') ? undefined
+  : async (input = {}) => JSON.parse(await __call(ns, fn, JSON.stringify(input ?? {}))) });
+const __fmt = (a) => a.map((x) => typeof x === 'string' ? x : JSON.stringify(x)).join(' ');
+globalThis.console = { log: (...a) => __log(__fmt(a)), info: (...a) => __log(__fmt(a)), warn: (...a) => __log(__fmt(a)), error: (...a) => __log(__fmt(a)) };
+globalThis.callTool = async (name, input = {}) => JSON.parse(await __call('', String(name), JSON.stringify(input ?? {})));
+`;
+
+const namespaceSetup = (fns) =>
+  [...new Set([...fns.values()].map((f) => f.ns))].map((ns) => `globalThis[${JSON.stringify(ns)}] = __mk(${JSON.stringify(ns)});`).join('\n');
+
+const wrapProgram = (js) => `(async () => { const __r = await ${js}(); return JSON.stringify({ v: __r === undefined ? null : __r, s: globalThis.state ?? {} }); })()`;
+
+const describeError = (e) =>
+  typeof e === 'object' && e ? `${e.name ?? 'Error'}: ${e.message}${e.stack ? `\n${String(e.stack).split('\n').slice(0, 4).join('\n')}` : ''}` : String(e);
+
+// __call(ns, fn, argsJson) returns a QuickJS promise settled by the host-side invoke.
+function bindCall(vm, runtime, invoke, isAlive) {
+  const callFn = vm.newFunction('__call', (nsH, fnH, argsH) => {
+    const ns = vm.getString(nsH);
+    const fn = vm.getString(fnH);
+    const args = JSON.parse(vm.getString(argsH));
+    const deferred = vm.newPromise();
+    invoke(ns, fn, args)
+      .then((value) => {
+        if (!isAlive()) return;
+        const h = vm.newString(JSON.stringify(value === undefined ? null : value));
+        deferred.resolve(h);
+        h.dispose();
+      })
+      .catch((err) => {
+        if (!isAlive()) return;
+        const h = vm.newError(err.message);
+        deferred.reject(h);
+        h.dispose();
+      });
+    deferred.settled.then(() => isAlive() && runtime.executePendingJobs());
+    return deferred.handle;
+  });
+  vm.setProp(vm.global, '__call', callFn);
+  callFn.dispose();
+}
+
+// __log(line) keeps console output up to `limit` characters in total.
+function bindLog(vm, logs, limit) {
+  let chars = 0;
+  const logFn = vm.newFunction('__log', (h) => {
+    const line = vm.getString(h);
+    if (chars < limit) logs.push(line.slice(0, limit - chars));
+    chars += line.length;
+  });
+  vm.setProp(vm.global, '__log', logFn);
+  logFn.dispose();
+}
+
+// Runs scripts in a fresh QuickJS context each time. `state` and `$last` carry over
+// between runs; `record` appends each run to the ledger.
+export function createSandbox({ catalog, shapes, execute, record, limits, log }) {
+  const quickjs = newQuickJSWASMModuleFromVariant(variant);
+  const carried = { state: '{}', last: 'null' };
+
+  function readOutcome(vm, res) {
+    if (res.timeout) return { error: `Wall-clock limit of ${limits.wallMs / 1000} s reached` };
+    if (res.error) {
+      const e = vm.dump(res.error);
+      res.error.dispose();
+      return { error: describeError(e) };
+    }
+    const out = JSON.parse(vm.getString(res.value));
+    res.value.dispose();
+    const state = JSON.stringify(out.s ?? {});
+    if (state.length <= limits.carryChars) carried.state = state;
+    return { value: out.v };
+  }
+
+  async function runProgram(vm, runtime, js, fns) {
+    vm.unwrapResult(vm.evalCode(PRELUDE)).dispose();
+    vm.unwrapResult(vm.evalCode(`${namespaceSetup(fns)}\nglobalThis.state = ${carried.state};\nglobalThis.$last = ${carried.last};`)).dispose();
+    const promiseHandle = vm.unwrapResult(vm.evalCode(wrapProgram(js), 'run_code.js'));
+    const settled = vm.resolvePromise(promiseHandle);
+    promiseHandle.dispose();
+    runtime.executePendingJobs();
+    const res = await Promise.race([settled, sleep(limits.wallMs).then(() => ({ timeout: true }))]);
+    return readOutcome(vm, res);
+  }
+
+  async function evaluate(js, { fns, invoke, run }) {
+    const QuickJS = await quickjs;
+    const runtime = QuickJS.newRuntime();
+    runtime.setMemoryLimit(limits.memoryBytes);
+    runtime.setMaxStackSize(2 ** 20);
+    runtime.setInterruptHandler(shouldInterruptAfterDeadline(run.started + limits.wallMs));
+    const vm = runtime.newContext();
+    let alive = true;
+    bindCall(vm, runtime, invoke, () => alive);
+    bindLog(vm, run.logs, limits.logChars);
+    try {
+      return await runProgram(vm, runtime, js, fns);
+    } catch (err) {
+      return { error: err.message };
+    } finally {
+      alive = false;
+      vm.dispose();
+      runtime.dispose();
+    }
+  }
+
+  function succeed(value, run) {
+    const full = JSON.stringify(value);
+    carried.last = full.length <= limits.carryChars ? full : 'null';
+    let result = value;
+    let truncated;
+    if (full.length > limits.returnChars) {
+      result = `${full.slice(0, limits.returnChars)}…`;
+      truncated = { totalChars: full.length, hint: 'Return a narrower projection; the full value is in $last for the next run.' };
+    }
+    const failed = run.trace.filter((t) => !t.ok).map((t) => `${t.fn}: ${t.type ?? 'error'}`);
+    const text = JSON.stringify({ result, ...(run.logs.length ? { logs: run.logs } : {}), calls: run.trace.length, ...(failed.length ? { failed } : {}), ...(truncated ? { truncated } : {}) });
+    record({ ok: true, started: run.started, trace: run.trace, returnedChars: text.length, returned: text });
+    return text;
+  }
+
+  function fail(message, run) {
+    const text = JSON.stringify({ error: message, ...(run.logs.length ? { logs: run.logs } : {}), calls: run.trace.length, completed: run.trace.filter((t) => t.ok).map((t) => t.fn).slice(0, 20) });
+    record({ ok: false, started: run.started, trace: run.trace, returnedChars: text.length, error: message, returned: text });
+    return { textResultForLlm: text, resultType: 'failure', error: message };
+  }
+
+  async function runCode({ code }) {
+    const run = { started: Date.now(), trace: [], logs: [] };
+    const fns = await catalog.load();
+    const invoke = createInvoker({ fns, trace: run.trace, execute, shapes, limits, log });
+    let js;
+    try {
+      js = toJs(normalizeCode(code));
+    } catch (err) {
+      return fail(`Syntax error: ${err.message}`, run);
+    }
+    const { value, error } = await evaluate(js, { fns, invoke, run });
+    if (error) return fail(error, run);
+    return succeed(value, run);
+  }
+
+  return { runCode };
+}

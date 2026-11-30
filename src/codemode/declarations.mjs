@@ -1,0 +1,88 @@
+import { propertyKey } from './identifiers.mjs';
+import { oneLine } from './util.mjs';
+
+// TypeScript declarations for search_functions, built from each tool's JSON schema and
+// the return shapes learned so far.
+
+function objectType(schema, depth) {
+  const props = schema.properties ?? {};
+  const keys = Object.keys(props);
+  if (!keys.length) return 'Record<string, unknown>';
+  const required = new Set(schema.required ?? []);
+  const pad = '  '.repeat(depth);
+  const lines = keys.map((k) => {
+    const p = props[k] ?? {};
+    const notes = [p.description && oneLine(p.description, 300), p.default !== undefined && `default ${JSON.stringify(p.default)}`].filter(Boolean).join('; ');
+    return `${notes ? `${pad}/** ${notes} */\n` : ''}${pad}${propertyKey(k)}${required.has(k) ? '' : '?'}: ${tsType(p, depth + 1)};`;
+  });
+  return `{\n${lines.join('\n')}\n${'  '.repeat(depth - 1)}}`;
+}
+
+function tsType(schema, depth) {
+  if (!schema || typeof schema !== 'object') return 'unknown';
+  if (schema.enum) return schema.enum.map((v) => JSON.stringify(v)).join(' | ');
+  if (schema.const !== undefined) return JSON.stringify(schema.const);
+  const union = schema.anyOf ?? schema.oneOf;
+  if (union) return union.map((s) => tsType(s, depth)).join(' | ');
+  if (Array.isArray(schema.type)) return schema.type.map((t) => tsType({ ...schema, type: t }, depth)).join(' | ');
+  switch (schema.type) {
+    case 'string':
+      return 'string';
+    case 'number':
+    case 'integer':
+      return 'number';
+    case 'boolean':
+      return 'boolean';
+    case 'null':
+      return 'null';
+    case 'array': {
+      const inner = tsType(schema.items, depth);
+      return /[|&]/.test(inner) ? `(${inner})[]` : `${inner}[]`;
+    }
+    default:
+      return objectType(schema, depth);
+  }
+}
+
+function declaration(f, learned) {
+  const key = `${f.ns}.${f.fn}`;
+  const returns = learned.returns ?? 'unknown';
+  const methodNotes = learned.byMethod.map(({ method, shape }) => ` * returns when method=${method}: ${shape}`).join('\n');
+  const doc = `/**\n * ${oneLine(f.description, 400)}${methodNotes ? `\n${methodNotes}` : ''}${returns === 'unknown' && !learned.byMethod.length ? '\n * Return shape not learned yet: inspect a small sample first.' : ''}\n */`;
+  return `${doc}\n${key}(input: ${tsType(f.schema, 1)}): Promise<${returns}>;`;
+}
+
+const words = (s) =>
+  String(s ?? '')
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 1);
+
+function namespaceHeader(fns) {
+  const counts = {};
+  for (const f of fns) counts[f.ns] = (counts[f.ns] ?? 0) + 1;
+  return `// Namespaces: ${Object.entries(counts).map(([ns, n]) => `${ns} (${n})`).join(', ')}`;
+}
+
+// Name matches count most, then description, then parameter names.
+function relevance(f, queryWords) {
+  const name = new Set(words(`${f.ns} ${f.fn}`));
+  const desc = new Set(words(f.description));
+  const params = new Set(words(Object.keys(f.schema?.properties ?? {}).join(' ')));
+  return queryWords.reduce((s, w) => s + (name.has(w) ? 3 : 0) + (desc.has(w) ? 1 : 0) + (params.has(w) ? 0.5 : 0), 0);
+}
+
+export function searchFunctions(catalogFns, shapes, { query = '', limit = 6 } = {}) {
+  const fns = [...catalogFns.values()];
+  const header = namespaceHeader(fns);
+  const q = words(query);
+  if (!q.length) return `${header}\n// Pass a query such as "list pull requests" to get signatures.`;
+  const matches = fns
+    .map((f) => ({ f, score: relevance(f, q) }))
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, Math.min(Math.max(Number(limit) || 6, 1), 20));
+  if (!matches.length) return `${header}\n// No match for "${query}". Try other words.`;
+  return `${header}\n\n${matches.map(({ f }) => declaration(f, shapes.of(`${f.ns}.${f.fn}`))).join('\n\n')}`;
+}

@@ -1,0 +1,65 @@
+import { normalizeResult } from './spill.mjs';
+import { oneLine, sleep } from './util.mjs';
+
+// Host side of one run's tool calls: lookup, call budget, concurrency, per-call timeout,
+// and the trace entry the ledger records for each call.
+
+function createLimiter(concurrency) {
+  let active = 0;
+  const waiting = [];
+  return {
+    acquire: () => (active < concurrency ? (active++, Promise.resolve()) : new Promise((r) => waiting.push(r))),
+    release: () => (waiting.length ? waiting.shift()() : active--),
+  };
+}
+
+// `ns` is empty when the script used callTool(name), which looks a tool up by Copilot's name.
+function findFunction(fns, ns, fn) {
+  const qualified = ns ? `${ns}.${fn}` : null;
+  const entry = qualified ? fns.get(qualified) : [...fns.values()].find((f) => f.name === fn);
+  if (entry) return entry;
+  const same = [...fns.values()].filter((f) => f.ns === ns).map((f) => f.fn);
+  throw new Error(`Unknown function ${qualified ?? fn}.${same.length ? ` ${ns} has: ${same.slice(0, 40).join(', ')}` : ` Namespaces: ${[...new Set([...fns.values()].map((f) => f.ns))].join(', ')}`}`);
+}
+
+const withTimeout = (promise, ms) =>
+  Promise.race([
+    promise,
+    sleep(ms).then(() => {
+      throw new Error(`timed out after ${ms} ms`);
+    }),
+  ]);
+
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+export function createInvoker({ fns, trace, execute, shapes, limits, log }) {
+  const limiter = createLimiter(limits.concurrency);
+  return async function invoke(ns, fn, args) {
+    const entry = findFunction(fns, ns, fn);
+    if (trace.length >= limits.maxCalls) throw new Error(`Call budget exhausted (${limits.maxCalls} calls per run)`);
+    const t = { fn: `${entry.ns}.${entry.fn}`, method: args?.method, ms: 0, chars: 0, ok: false };
+    trace.push(t);
+    await limiter.acquire();
+    const t0 = Date.now();
+    try {
+      const r = normalizeResult(await withTimeout(execute({ name: entry.name, arguments: args ?? {} }), limits.callTimeoutMs), log);
+      t.chars = r.text?.length ?? 0;
+      t.type = r.type ?? 'success';
+      if (r.spilled) t.spilled = true;
+      if (!r.ok) throw new Error(`${t.fn} ${r.type ?? 'failed'}: ${oneLine(r.error || r.text, 1500)}`);
+      t.ok = true;
+      const value = parseJson(r.text);
+      shapes.learn(t.fn, args, value);
+      return value;
+    } finally {
+      t.ms = Date.now() - t0;
+      limiter.release();
+    }
+  };
+}

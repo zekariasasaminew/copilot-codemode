@@ -12,5 +12,5 @@ const common = {
   logLevel: 'info',
 };
 
-await build({ ...common, entryPoints: ['src/extension.mjs'], outfile: 'extensions/codemode/extension.mjs' });
+await build({ ...common, entryPoints: ['src/codemode/index.mjs'], outfile: 'extensions/codemode/extension.mjs' });
 await build({ ...common, entryPoints: ['src/guide.mjs'], outfile: 'extensions/codemode-guide/extension.mjs' });
