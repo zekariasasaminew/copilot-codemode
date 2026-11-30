@@ -38,4 +38,16 @@ describe('one-line scripts sent with escaped line breaks', () => {
 
     assert.equal(out.result, 2);
   });
+
+  it('should run a script whose escaped line breaks follow a comment', async () => {
+    const out = await run(String.raw`const a = 1; // the first value\nreturn a + 1;`);
+
+    assert.equal(out.result, 2);
+  });
+
+  it('should keep an escaped backslash followed by n while replacing the escapes', async () => {
+    const out = await run(String.raw`const path = 'C:\\new';\nreturn path;`);
+
+    assert.equal(out.result, String.raw`C:\new`);
+  });
 });

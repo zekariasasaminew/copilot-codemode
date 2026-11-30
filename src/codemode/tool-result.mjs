@@ -9,13 +9,13 @@ import { CALL_STATUS } from './call-status.mjs';
 // saved as <ms>-copilot-tool-output-<hex>.txt, shell output as
 // <ms>-copilot-tool-output-<pid>-<uuid>.txt.
 const SPILL = /^Output too large to read at once \([^)]*\)\. Saved to: (.+?)\r?\n/;
-const SPILL_NAME = /^\d+-copilot-tool-output-(?:\d+-)?[0-9a-f-]+\.txt$/;
+const SPILL_NAME = /^\d+-copilot-tool-output-(?:[0-9a-f]+|\d+-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.txt$/;
 
 const isSpillFile = (file) => path.dirname(file).toLowerCase() === path.resolve(os.tmpdir()).toLowerCase() && SPILL_NAME.test(path.basename(file));
 
-// { text, spilled: true } when the output was read back, { text, spilled: false } when there
-// was no notice, and { spilled: 'rejected', error } when the notice was not followed, so the
-// call fails instead of handing the notice to the script as if it were the output.
+// { text, spilled } with the output read back when there was a notice, or { text, rejected }
+// with the reason when the notice was not followed, so that the call fails instead of handing
+// the notice to the script as if it were the output.
 function unspill(text, log) {
   const m = typeof text === 'string' ? text.match(SPILL) : null;
   if (!m) return { text, spilled: false };
@@ -23,13 +23,13 @@ function unspill(text, log) {
   const saved = `the result is a notice that output was saved to ${file}`;
   if (!isSpillFile(file)) {
     log('spill path rejected', file);
-    return { text, spilled: 'rejected', error: `${saved}, and run_code reads saved output only from Copilot's spill files in ${os.tmpdir()}` };
+    return { text, rejected: `${saved}, and run_code reads saved output only from Copilot's spill files in ${os.tmpdir()}` };
   }
   try {
     return { text: readFileSync(file, 'utf8'), spilled: true };
   } catch (err) {
     log('spill read failed', err.message);
-    return { text, spilled: 'rejected', error: `${saved}, which run_code could not read: ${err.message}` };
+    return { text, rejected: `${saved}, which run_code could not read: ${err.message}` };
   }
 }
 
@@ -37,7 +37,7 @@ function unspill(text, log) {
 export function normalizeResult(res, log) {
   const ok = typeof res === 'string' || res?.resultType === 'success';
   const raw = typeof res === 'string' ? res : (res?.textResultForLlm ?? (res?.contents ?? []).map((c) => c.text ?? '').join('\n'));
-  const spill = unspill(raw, log);
-  if (spill.spilled === 'rejected') return { ok: false, type: CALL_STATUS.spillRejected, ...spill };
-  return { ok, type: res?.resultType, error: res?.error, ...spill };
+  const { text, spilled, rejected } = unspill(raw, log);
+  if (rejected) return { ok: false, type: CALL_STATUS.spillRejected, error: rejected, text };
+  return { ok, type: res?.resultType, error: res?.error, text, spilled };
 }

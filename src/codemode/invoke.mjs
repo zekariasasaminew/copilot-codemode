@@ -104,7 +104,7 @@ export function createInvoker({ fns, trace, execute, shapes, limits, log, signal
       const r = normalizeResult(raw, log);
       t.chars = r.text?.length ?? 0;
       t.type = r.type ?? 'success';
-      if (r.spilled) t.spilled = r.spilled;
+      if (r.spilled) t.spilled = true;
       if (!r.ok) throw new Error(`${t.fn} ${r.type ?? 'failed'}: ${oneLine(r.error || r.text, ERROR_EXCERPT_CHARS)}`);
       t.ok = true;
       const value = parseJson(r.text);

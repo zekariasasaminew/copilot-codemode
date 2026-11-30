@@ -3968,7 +3968,7 @@ import { readFileSync as readFileSync2 } from "node:fs";
 import os2 from "node:os";
 import path2 from "node:path";
 var SPILL = /^Output too large to read at once \([^)]*\)\. Saved to: (.+?)\r?\n/;
-var SPILL_NAME = /^\d+-copilot-tool-output-(?:\d+-)?[0-9a-f-]+\.txt$/;
+var SPILL_NAME = /^\d+-copilot-tool-output-(?:[0-9a-f]+|\d+-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.txt$/;
 var isSpillFile = (file) => path2.dirname(file).toLowerCase() === path2.resolve(os2.tmpdir()).toLowerCase() && SPILL_NAME.test(path2.basename(file));
 function unspill(text, log2) {
   const m = typeof text === "string" ? text.match(SPILL) : null;
@@ -3977,21 +3977,21 @@ function unspill(text, log2) {
   const saved = `the result is a notice that output was saved to ${file}`;
   if (!isSpillFile(file)) {
     log2("spill path rejected", file);
-    return { text, spilled: "rejected", error: `${saved}, and run_code reads saved output only from Copilot's spill files in ${os2.tmpdir()}` };
+    return { text, rejected: `${saved}, and run_code reads saved output only from Copilot's spill files in ${os2.tmpdir()}` };
   }
   try {
     return { text: readFileSync2(file, "utf8"), spilled: true };
   } catch (err) {
     log2("spill read failed", err.message);
-    return { text, spilled: "rejected", error: `${saved}, which run_code could not read: ${err.message}` };
+    return { text, rejected: `${saved}, which run_code could not read: ${err.message}` };
   }
 }
 function normalizeResult(res, log2) {
   const ok = typeof res === "string" || res?.resultType === "success";
   const raw = typeof res === "string" ? res : res?.textResultForLlm ?? (res?.contents ?? []).map((c) => c.text ?? "").join("\n");
-  const spill = unspill(raw, log2);
-  if (spill.spilled === "rejected") return { ok: false, type: CALL_STATUS.spillRejected, ...spill };
-  return { ok, type: res?.resultType, error: res?.error, ...spill };
+  const { text, spilled, rejected } = unspill(raw, log2);
+  if (rejected) return { ok: false, type: CALL_STATUS.spillRejected, error: rejected, text };
+  return { ok, type: res?.resultType, error: res?.error, text, spilled };
 }
 
 // src/codemode/invoke.mjs
@@ -4072,7 +4072,7 @@ function createInvoker({ fns, trace, execute, shapes: shapes2, limits, log: log2
       const r = normalizeResult(raw, log2);
       t.chars = r.text?.length ?? 0;
       t.type = r.type ?? "success";
-      if (r.spilled) t.spilled = r.spilled;
+      if (r.spilled) t.spilled = true;
       if (!r.ok) throw new Error(`${t.fn} ${r.type ?? "failed"}: ${oneLine(r.error || r.text, ERROR_EXCERPT_CHARS)}`);
       t.ok = true;
       const value = parseJson(r.text);
@@ -4088,6 +4088,7 @@ function createInvoker({ fns, trace, execute, shapes: shapes2, limits, log: log2
 // src/codemode/normalize.mjs
 import * as nodeModule from "node:module";
 import vm from "node:vm";
+var LINE_BREAK_ESCAPE = /(?<!\\)((?:\\\\)*)\\n/g;
 function normalizeCode(raw) {
   let code = String(raw ?? "").trim();
   const fence = code.match(/^```[a-zA-Z]*\n([\s\S]*?)\n?```$/);
@@ -4103,10 +4104,12 @@ ${body}
   return typeof nodeModule.stripTypeScriptTypes === "function" ? nodeModule.stripTypeScriptTypes(wrapped) : wrapped;
 }
 function withLineBreaks(code) {
-  if (code.includes("\n") || !code.includes("\\n") || compiles(code)) return code;
-  const rewritten = code.replace(/\\n/g, "\n");
+  if (code.includes("\n") || !code.includes("\\n")) return code;
+  if (compiles(code) && !endsInLineComment(code)) return code;
+  const rewritten = code.replace(LINE_BREAK_ESCAPE, "$1\n");
   return compiles(rewritten) ? rewritten : code;
 }
+var endsInLineComment = (code) => compiles(`${code} }`);
 function compiles(body) {
   try {
     new vm.Script(toJs(body));

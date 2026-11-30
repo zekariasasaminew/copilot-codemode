@@ -72,7 +72,7 @@ describe('spill notices run_code does not read back', () => {
 
     assert.deepEqual(
       ext.ledger()[0].trace.map(({ fn, ok, type, spilled }) => ({ fn, ok, type, spilled })),
-      [{ fn: 'builtin.powershell', ok: false, type: 'spill-rejected', spilled: 'rejected' }],
+      [{ fn: 'builtin.powershell', ok: false, type: 'spill-rejected', spilled: undefined }],
     );
   });
 });

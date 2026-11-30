@@ -1,6 +1,9 @@
 import * as nodeModule from 'node:module';
 import vm from 'node:vm';
 
+// A "\n" after an even number of backslashes; "\\n" is a backslash followed by n.
+const LINE_BREAK_ESCAPE = /(?<!\\)((?:\\\\)*)\\n/g;
+
 export function normalizeCode(raw) {
   let code = String(raw ?? '').trim();
   const fence = code.match(/^```[a-zA-Z]*\n([\s\S]*?)\n?```$/);
@@ -16,13 +19,19 @@ export function toJs(body) {
 }
 
 // Some models send a script on one line with "\n" escapes in place of line breaks. The
-// escapes become line breaks only when the script does not compile as sent and does after,
-// so a "\n" inside a string, regex or path keeps its meaning.
+// escapes become line breaks only when the script does not compile as sent, or compiles only
+// because a line comment swallows the rest of it, and does compile after. So a "\n" inside a
+// string, regex or path keeps its meaning.
 function withLineBreaks(code) {
-  if (code.includes('\n') || !code.includes('\\n') || compiles(code)) return code;
-  const rewritten = code.replace(/\\n/g, '\n');
+  if (code.includes('\n') || !code.includes('\\n')) return code;
+  if (compiles(code) && !endsInLineComment(code)) return code;
+  const rewritten = code.replace(LINE_BREAK_ESCAPE, '$1\n');
   return compiles(rewritten) ? rewritten : code;
 }
+
+// A script that compiles still compiles with a closing brace appended only when the brace
+// lands in a line comment.
+const endsInLineComment = (code) => compiles(`${code} }`);
 
 // Compiles the script without running it.
 function compiles(body) {

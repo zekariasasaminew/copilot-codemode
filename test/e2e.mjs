@@ -208,7 +208,7 @@ const TESTS = [
     ),
     check: ({ ledger }) => {
       const l = last(ledger);
-      return [l?.ok && !l.returned.includes('marker-7319') && l.returned.includes('spill-rejected') && l.trace[0].spilled === 'rejected', { returned: l?.returned, spilled: l?.trace[0]?.spilled }];
+      return [l?.ok && !l.returned.includes('marker-7319') && l.returned.includes('spill-rejected') && l.trace[0].type === 'spill-rejected', { returned: l?.returned, type: l?.trace[0]?.type }];
     },
   },
   {
