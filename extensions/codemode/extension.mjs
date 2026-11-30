@@ -3750,7 +3750,8 @@ var ident = (s) => {
   if (/^[0-9]/.test(id)) id = `_${id}`;
   return RESERVED.has(id) ? `${id}_` : id;
 };
-var propertyKey = (k) => SAFE_KEY.test(k) ? k : JSON.stringify(k);
+var isSafeKey = (k) => SAFE_KEY.test(k);
+var propertyKey = (k) => isSafeKey(k) ? k : JSON.stringify(k);
 var arrayType = (inner) => /[|&]/.test(inner) ? `(${inner})[]` : `${inner}[]`;
 
 // src/codemode/timing.mjs
@@ -3846,7 +3847,14 @@ function readConfig(env) {
     files: {
       shapes: path.join(dataDir, "shapes.json"),
       ledger: path.join(dataDir, "ledger.jsonl"),
+      ledgerRotated: path.join(dataDir, "ledger.1.jsonl"),
       log: path.join(dataDir, "extension.log")
+    },
+    // What each ledger line keeps of a run's result (CODEMODE_LEDGER_FULL=1 keeps an excerpt),
+    // and the size past which the ledger moves to ledgerRotated, replacing the older copy.
+    ledger: {
+      returnedChars: env.CODEMODE_LEDGER_FULL === "1" ? 4e3 : 0,
+      maxBytes: 5 * 2 ** 20
     },
     limits: {
       wallMs: Number(env.CODEMODE_WALL_MS) || 18e4,
@@ -3863,7 +3871,7 @@ function readConfig(env) {
 }
 
 // src/codemode/ledger.mjs
-import { appendFileSync } from "node:fs";
+import { appendFileSync, renameSync, statSync } from "node:fs";
 
 // src/codemode/call-status.mjs
 var CALL_STATUS = Object.freeze({ queued: "queued", sent: "sent", cancelled: "cancelled", timeout: "timeout", error: "error" });
@@ -3874,15 +3882,32 @@ var isFailed = (t) => !t.ok && !isCancelled(t) && !isPending(t);
 var sentCalls = (trace) => trace.filter((t) => !isCancelled(t));
 
 // src/codemode/ledger.mjs
-var RETURNED_EXCERPT_CHARS = 4e3;
-function createLedger({ file, currentSessionId }) {
+function rotateIfFull({ ledger, ledgerRotated }, maxBytes, log2) {
+  try {
+    if (statSync(ledger).size > maxBytes) renameSync(ledger, ledgerRotated);
+  } catch (err) {
+    if (err.code !== "ENOENT") log2("ledger not rotated", err.message);
+  }
+}
+function createLedger({ files, policy, currentSessionId, log: log2 }) {
+  const keepsReturned = policy.returnedChars > 0;
   return function record({ ok, run, text, error }) {
     const keptChars = run.trace.reduce((n, t) => n + t.chars, 0);
-    appendFileSync(
-      file,
-      `${JSON.stringify({ at: new Date(run.started).toISOString(), session: currentSessionId(), agent: run.agentId, ok, ms: Date.now() - run.started, calls: sentCalls(run.trace).length, keptChars, returnedChars: text.length, error, returned: text.slice(0, RETURNED_EXCERPT_CHARS), trace: run.trace })}
-`
-    );
+    const line = {
+      at: new Date(run.started).toISOString(),
+      session: currentSessionId(),
+      agent: run.agentId,
+      ok,
+      ms: Date.now() - run.started,
+      calls: sentCalls(run.trace).length,
+      keptChars,
+      returnedChars: text.length,
+      ...keepsReturned && { error, returned: text.slice(0, policy.returnedChars) },
+      trace: run.trace
+    };
+    rotateIfFull(files, policy.maxBytes, log2);
+    appendFileSync(files.ledger, `${JSON.stringify(line)}
+`);
   };
 }
 
@@ -3932,6 +3957,88 @@ function smartUnwrap(val) {
 var SEPARATOR = "/";
 var innerCallId = (callId, n) => `${callId}${SEPARATOR}${n}`;
 
+// src/codemode/shapes.mjs
+import { existsSync, readFileSync, renameSync as renameSync2, writeFileSync } from "node:fs";
+var MAX_SHAPE_KEYS = 24;
+var MAX_SHAPE_DEPTH = 2;
+var MAX_KEY_CHARS = 40;
+var MAX_METHODS_PER_FUNCTION = 20;
+var FUNCTION_KEY = /^[\w$]+\.[\w$]+$/;
+var METHOD_NAME = /^[\w.:/-]{1,40}$/;
+var SHAPE_TEXT = /^[\w$ {}[\]();:|,<>…]*$/;
+var PROSE = /[\w$] +[\w$]/;
+var isShapeKey = (k) => k.length <= MAX_KEY_CHARS && isSafeKey(k);
+var isShapeText = (text) => typeof text === "string" && SHAPE_TEXT.test(text) && !PROSE.test(text) && text.split(/[^\w$]+/).every((word) => word.length <= MAX_KEY_CHARS);
+var functionOfKey = (key) => key.split("#")[0];
+var methodOfKey = (key) => key.split("#")[1];
+var isStoredKey = (key) => {
+  const [fn, method, ...rest] = key.split("#");
+  return !rest.length && FUNCTION_KEY.test(fn) && (method === void 0 || METHOD_NAME.test(method));
+};
+var methodKeysOf = (shapes2, fnKey) => Object.keys(shapes2).filter((k) => functionOfKey(k) === fnKey && methodOfKey(k) !== void 0);
+var fits = (shapes2, key) => key in shapes2 || methodOfKey(key) === void 0 || methodKeysOf(shapes2, functionOfKey(key)).length < MAX_METHODS_PER_FUNCTION;
+function shapeOf(v, depth = 0) {
+  if (v === null) return "null";
+  if (Array.isArray(v)) return v.length ? arrayType(shapeOf(v[0], depth)) : "unknown[]";
+  if (typeof v === "object") return objectShape(v, depth);
+  return typeof v;
+}
+function objectShape(v, depth) {
+  if (depth >= MAX_SHAPE_DEPTH) return "object";
+  const keys = Object.keys(v);
+  if (!keys.every(isShapeKey)) return `Record<string, ${keys.length ? shapeOf(v[keys[0]], depth + 1) : "unknown"}>`;
+  const parts = keys.slice(0, MAX_SHAPE_KEYS).map((k) => `${k}: ${shapeOf(v[k], depth + 1)}`);
+  return `{ ${parts.join("; ")}${keys.length > MAX_SHAPE_KEYS ? "; \u2026" : ""} }`;
+}
+function shapeMethod(schema, args) {
+  const method = args?.method;
+  const listed = schema?.properties?.method?.enum;
+  return typeof method === "string" && Array.isArray(listed) && listed.includes(method) && METHOD_NAME.test(method) ? method : void 0;
+}
+function keepValid(stored) {
+  const kept = {};
+  for (const [key, shape] of Object.entries(stored ?? {})) {
+    if (isStoredKey(key) && isShapeText(shape) && fits(kept, key)) kept[key] = shape;
+  }
+  return kept;
+}
+function loadShapes(file, log2) {
+  if (!existsSync(file)) return {};
+  try {
+    return keepValid(JSON.parse(readFileSync(file, "utf8")));
+  } catch (err) {
+    log2("shapes unreadable, starting empty", err.message);
+    return {};
+  }
+}
+function saveShapes(file, shapes2, log2) {
+  const temp = `${file}.${process.pid}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify(shapes2, null, 1));
+    renameSync2(temp, file);
+  } catch (err) {
+    log2("shapes not saved", err.message);
+  }
+}
+function createShapeStore({ file, log: log2 }) {
+  const shapes2 = loadShapes(file, log2);
+  function learn(fnKey, method, value) {
+    if (value === void 0 || typeof value === "string") return;
+    const key = method === void 0 ? fnKey : `${fnKey}#${method}`;
+    const shape = shapeOf(value);
+    if (shapes2[key] === shape || !fits(shapes2, key)) return;
+    shapes2[key] = shape;
+    saveShapes(file, shapes2, log2);
+  }
+  function of(fnKey) {
+    return {
+      returns: shapes2[fnKey],
+      byMethod: methodKeysOf(shapes2, fnKey).map((k) => ({ method: methodOfKey(k), shape: shapes2[k] }))
+    };
+  }
+  return { learn, of };
+}
+
 // src/codemode/text.mjs
 var oneLine = (s, max) => {
   const t = String(s ?? "").replace(/\s+/g, " ").trim();
@@ -3939,7 +4046,7 @@ var oneLine = (s, max) => {
 };
 
 // src/codemode/tool-result.mjs
-import { readFileSync } from "node:fs";
+import { readFileSync as readFileSync2 } from "node:fs";
 import os2 from "node:os";
 import path2 from "node:path";
 var SPILL = /^Output too large to read at once \([^)]*\)\. Saved to: (.+?)\r?\n/;
@@ -3953,7 +4060,7 @@ function unspill(text, log2) {
     return { text, spilled: false };
   }
   try {
-    return { text: readFileSync(file, "utf8"), spilled: true };
+    return { text: readFileSync2(file, "utf8"), spilled: true };
   } catch (err) {
     log2("spill read failed", err.message);
     return { text, spilled: false };
@@ -4047,7 +4154,7 @@ function createInvoker({ fns, trace, execute, shapes: shapes2, limits, log: log2
       if (!r.ok) throw new Error(`${t.fn} ${r.type ?? "failed"}: ${oneLine(r.error || r.text, ERROR_EXCERPT_CHARS)}`);
       t.ok = true;
       const value = parseJson(r.text);
-      shapes2.learn(t.fn, args, value);
+      shapes2.learn(t.fn, shapeMethod(entry.schema, args), value);
       return value;
     } finally {
       t.ms = Date.now() - t0;
@@ -4405,10 +4512,12 @@ function tsType(schema, depth) {
 }
 function declaration(f, learned) {
   const returns = learned.returns ?? "unknown";
+  const observed = learned.returns !== void 0 || learned.byMethod.length > 0;
   const notes = [
     f.renamed && `Copilot tool ${f.name}, renamed to avoid a name clash.`,
+    observed && "Return shape observed in earlier results, not declared by the tool.",
     ...learned.byMethod.map(({ method, shape }) => `returns when method=${method}: ${shape}`),
-    returns === "unknown" && !learned.byMethod.length && "Return shape not learned yet: inspect a small sample first."
+    !observed && "Return shape not learned yet: inspect a small sample first."
   ].filter(Boolean);
   const doc = [oneLine(f.description, DESCRIPTION_CHARS), ...notes].map((line) => ` * ${line}`).join("\n");
   return `/**
@@ -4443,40 +4552,6 @@ function searchFunctions(catalogFns, shapes2, { query = "", limit = DEFAULT_LIMI
 ${matches.map(({ f }) => declaration(f, shapes2.of(qualifiedName(f)))).join("\n\n")}`;
 }
 
-// src/codemode/shapes.mjs
-import { existsSync, readFileSync as readFileSync2, writeFileSync } from "node:fs";
-var MAX_SHAPE_KEYS = 24;
-var MAX_SHAPE_DEPTH = 2;
-function shapeOf(v, depth = 0) {
-  if (v === null) return "null";
-  if (Array.isArray(v)) return v.length ? arrayType(shapeOf(v[0], depth)) : "unknown[]";
-  if (typeof v === "object") {
-    if (depth >= MAX_SHAPE_DEPTH) return "object";
-    const keys = Object.keys(v);
-    const parts = keys.slice(0, MAX_SHAPE_KEYS).map((k) => `${propertyKey(k)}: ${shapeOf(v[k], depth + 1)}`);
-    return `{ ${parts.join("; ")}${keys.length > MAX_SHAPE_KEYS ? "; \u2026" : ""} }`;
-  }
-  return typeof v;
-}
-function createShapeStore(file) {
-  const shapes2 = existsSync(file) ? JSON.parse(readFileSync2(file, "utf8")) : {};
-  function learn(fnKey, args, value) {
-    if (value === void 0 || typeof value === "string") return;
-    const key = `${fnKey}${typeof args?.method === "string" ? `#${args.method}` : ""}`;
-    const shape = shapeOf(value);
-    if (shapes2[key] === shape) return;
-    shapes2[key] = shape;
-    writeFileSync(file, JSON.stringify(shapes2, null, 1));
-  }
-  function of(fnKey) {
-    return {
-      returns: shapes2[fnKey],
-      byMethod: Object.entries(shapes2).filter(([k]) => k.startsWith(`${fnKey}#`)).map(([k, shape]) => ({ method: k.split("#")[1], shape }))
-    };
-  }
-  return { learn, of };
-}
-
 // src/codemode/index.mjs
 var sdk = await importSdk();
 var here = path3.dirname(fileURLToPath(import.meta.url));
@@ -4494,12 +4569,12 @@ var toolsFor = async (agentId) => {
   await historyRead;
   return scopes.scope(await catalog.load(), agentId);
 };
-var shapes = createShapeStore(config.files.shapes);
+var shapes = createShapeStore({ file: config.files.shapes, log });
 var sandbox = createSandbox({
   toolsFor,
   shapes,
   execute: (request) => session.rpc.tools.execute(request),
-  record: createLedger({ file: config.files.ledger, currentSessionId: () => session?.sessionId }),
+  record: createLedger({ files: config.files, policy: config.ledger, currentSessionId: () => session?.sessionId, log }),
   limits: config.limits,
   log
 });

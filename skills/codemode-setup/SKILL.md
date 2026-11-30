@@ -61,7 +61,7 @@ The log at `~/.copilot/codemode/extension.log` shows a `joined` line and a `cata
 
 ## Measure savings
 
-Every run is recorded in `~/.copilot/codemode/ledger.jsonl`. Summarize it:
+Every run is recorded in `~/.copilot/codemode/ledger.jsonl`, which moves to `ledger.1.jsonl` past 5 MB. The ledger keeps counts, timings and the tools each run called, not what the run returned. Summarize both files:
 
 ```sh
 node "<plugin dir>/scripts/savings.mjs"
@@ -84,6 +84,7 @@ Environment variables read when the extension starts:
 | `CODEMODE_MAX_CALLS` | `300` | Tool calls allowed per run |
 | `CODEMODE_MEMORY_MB` | `256` | Script heap limit per run |
 | `CODEMODE_RETURN_CHARS` | `24000` | Result size before truncation (the full value stays in `$last`) |
+| `CODEMODE_LEDGER_FULL` | off | `1` keeps the first 4000 characters of each run's result or error in the ledger. It can hold tool output, so leave it off outside tests |
 | `CODEMODE_GUIDE` | on | `off` stops the guide from adding run_code hints |
 | `CODEMODE_NUDGE_SAME` / `CODEMODE_NUDGE_ANY` | `3` / `4` | Direct calls to one MCP tool, or to any MCP tools, in one turn before the guide suggests run_code |
 

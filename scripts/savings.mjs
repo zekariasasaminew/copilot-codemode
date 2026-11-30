@@ -1,23 +1,24 @@
 // Summarizes the code-mode ledger: how much tool output stayed in the sandbox instead of
 // the model's context.
 import { existsSync, readFileSync } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { readConfig } from '../src/codemode/config.mjs';
 
 const arg = (name) => {
   const i = process.argv.indexOf(name);
   return i > 0 ? process.argv[i + 1] : undefined;
 };
-const dir = arg('--dir') || process.env.CODEMODE_DATA_DIR || path.join(process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot'), 'codemode');
+const { dataDir: dir, files } = readConfig({ ...process.env, CODEMODE_DATA_DIR: arg('--dir') || process.env.CODEMODE_DATA_DIR });
 const since = arg('--since');
-const file = path.join(dir, 'ledger.jsonl');
-if (!existsSync(file)) {
-  console.log(`No ledger at ${file} yet. Run something with run_code first.`);
+// The older runs first: the extension moves a full ledger to ledgerRotated.
+const ledgers = [files.ledgerRotated, files.ledger].filter(existsSync);
+if (!ledgers.length) {
+  console.log(`No ledger at ${files.ledger} yet. Run something with run_code first.`);
   process.exit(0);
 }
 
-const runs = readFileSync(file, 'utf8')
-  .split(/\r?\n/)
+const runs = ledgers
+  .flatMap((file) => readFileSync(file, 'utf8').split(/\r?\n/))
   .filter(Boolean)
   .map((l) => JSON.parse(l))
   .filter((r) => !since || r.at >= since);

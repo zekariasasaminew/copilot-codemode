@@ -128,4 +128,15 @@ describe('shapes.json on disk', () => {
 
     assert.deepEqual(stored, { 'tracker.list_labels': '{ name: string }[]' });
   });
+
+  it('should show a later session the shapes an earlier one learned', async () => {
+    const dataDir = tempDataDir();
+    const first = await loadExtension({ tools: [listLabels([{ name: 'bug', meta: { id: 1 }, byUser: { 'ana b': 2 }, tags: [] }])], dataDir });
+    await first.runCode('return await tracker.list_labels({});');
+    const later = await loadExtension({ tools: [listLabels([])], dataDir });
+
+    const declaration = await declarationOf(later);
+
+    assert.match(declaration, /\): Promise<\{ name: string; meta: \{ id: number \}; byUser: Record<string, number>; tags: unknown\[\] \}\[\]>;$/);
+  });
 });

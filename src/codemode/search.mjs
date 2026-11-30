@@ -49,10 +49,12 @@ function tsType(schema, depth) {
 
 function declaration(f, learned) {
   const returns = learned.returns ?? 'unknown';
+  const observed = learned.returns !== undefined || learned.byMethod.length > 0;
   const notes = [
     f.renamed && `Copilot tool ${f.name}, renamed to avoid a name clash.`,
+    observed && 'Return shape observed in earlier results, not declared by the tool.',
     ...learned.byMethod.map(({ method, shape }) => `returns when method=${method}: ${shape}`),
-    returns === 'unknown' && !learned.byMethod.length && 'Return shape not learned yet: inspect a small sample first.',
+    !observed && 'Return shape not learned yet: inspect a small sample first.',
   ].filter(Boolean);
   const doc = [oneLine(f.description, DESCRIPTION_CHARS), ...notes].map((line) => ` * ${line}`).join('\n');
   return `/**\n${doc}\n */\n${qualifiedName(f)}(input: ${tsType(f.schema, 1)}): Promise<${returns}>;`;
