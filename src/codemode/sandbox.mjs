@@ -6,12 +6,15 @@ import { newQuickJSWASMModuleFromVariant } from 'quickjs-emscripten-core';
 import { createInvoker } from './invoke.mjs';
 import { normalizeCode, toJs } from './normalize.mjs';
 import { evaluate } from './quickjs-run.mjs';
-import { failureText, successText } from './run-result.mjs';
+import { failureText, successText, toolFailure } from './run-result.mjs';
 import { serialize } from './serial.mjs';
 
 const CANCELLED = 'Run cancelled: Copilot aborted the run_code call';
 const HINT_IN_LAST = 'Return a narrower projection; the full value is in $last for the next run.';
 const HINT_NARROWER = 'Return a narrower projection.';
+
+const MAIN_AGENT = Symbol('main agent');
+const EMPTY_CARRY = Object.freeze({ state: '{}', last: 'null' });
 
 const fitsCarry = (json, limits) => json.length <= limits.carryChars;
 const overLimit = (json, limits) => `${json.length} characters is over the ${limits.carryChars} limit`;
@@ -38,9 +41,18 @@ function spentReason(module, teardownError, limits) {
   return wasmBytes > limits.memoryBytes ? { wasmBytes } : undefined;
 }
 
-export function createSandbox({ catalog, shapes, execute, record, limits, log }) {
+// `toolsFor(agentId)` resolves to { kind: 'allowed', fns } with the catalog functions an agent
+// may call, or { kind: 'unknown-agent', message }.
+export function createSandbox({ toolsFor, shapes, execute, record, limits, log }) {
   let quickjs = newQuickJSWASMModuleFromVariant(variant);
-  const carried = { state: '{}', last: 'null' };
+  const carriedByAgent = new Map();
+
+  // `state` and `$last` of one agent: each agent, the main one included, keeps its own.
+  function carriedFor(agentId) {
+    const key = agentId ?? MAIN_AGENT;
+    if (!carriedByAgent.has(key)) carriedByAgent.set(key, { ...EMPTY_CARRY });
+    return carriedByAgent.get(key);
+  }
 
   // The old module is freed once nothing references it.
   function renewIfSpent(module, teardownError) {
@@ -53,11 +65,11 @@ export function createSandbox({ catalog, shapes, execute, record, limits, log })
   function fail(message, run) {
     const text = failureText(message, run);
     record({ ok: false, run, text, error: message });
-    return { textResultForLlm: text, resultType: 'failure', error: message };
+    return toolFailure(text, message);
   }
 
   // Carries `state` and the result ($last) into the next run where they fit, and warns where not.
-  function succeed({ json, state }, run) {
+  function succeed({ json, state }, run, carried) {
     const keepState = fitsCarry(state, limits);
     const keepLast = fitsCarry(json, limits);
     if (keepState) carried.state = state;
@@ -72,7 +84,18 @@ export function createSandbox({ catalog, shapes, execute, record, limits, log })
   }
 
   async function runScript(code, { run, controller, endAtDeadline }) {
-    const fns = await catalog.load();
+    const scope = await toolsFor(run.agentId);
+    switch (scope.kind) {
+      case 'allowed':
+        return runWithTools(code, scope.fns, { run, controller, endAtDeadline });
+      case 'unknown-agent':
+        return fail(scope.message, run);
+      default:
+        throw new Error(`Unknown agent scope: ${scope.kind}`);
+    }
+  }
+
+  async function runWithTools(code, fns, { run, controller, endAtDeadline }) {
     let js;
     try {
       js = toJs(normalizeCode(code));
@@ -82,27 +105,29 @@ export function createSandbox({ catalog, shapes, execute, record, limits, log })
     const module = await quickjs;
     // The wall clock or Copilot may have ended the run while the tools or QuickJS loaded.
     if (controller.signal.aborted) return fail(controller.signal.reason.message, run);
-    const invoke = createInvoker({ fns, trace: run.trace, execute, shapes, limits, log, signal: controller.signal });
+    const invoke = createInvoker({ fns, trace: run.trace, execute, shapes, limits, log, signal: controller.signal, callId: run.callId });
+    const carried = carriedFor(run.agentId);
     const { outcome, teardownError } = await evaluate(module, { js, fns, invoke, run, carried, limits, controller, endAtDeadline });
     renewIfSpent(module, teardownError);
     switch (outcome.kind) {
       case 'failed':
         return fail(outcome.error, run);
       case 'returned':
-        return succeed(outcome, run);
+        return succeed(outcome, run, carried);
       case 'carried-unloadable':
-        carried.state = '{}';
-        carried.last = 'null';
+        Object.assign(carried, EMPTY_CARRY);
         return fail(outcome.error, run);
       default:
         throw new Error(`Unknown run outcome: ${outcome.kind}`);
     }
   }
 
-  // `invocation.signal` aborts when Copilot cancels the call.
-  async function runCode({ code }, { signal: cancel } = {}) {
+  // From the invocation: `signal` aborts when Copilot cancels the call, `agentId` names the
+  // subagent that made it (none for the main agent), and `toolCallId` becomes the prefix of
+  // every inner call's id.
+  async function runCode({ code }, { signal: cancel, agentId, toolCallId } = {}) {
     const started = Date.now();
-    const run = { started, deadline: started + limits.wallMs, trace: [], logs: [] };
+    const run = { started, deadline: started + limits.wallMs, agentId, callId: toolCallId, trace: [], logs: [] };
     const controller = new AbortController();
     const endAtDeadline = () => controller.abort(new Error(`Wall-clock limit of ${limits.wallMs / 1000} s reached`));
     const stopWatching = watchRun(controller, { cancel, deadline: run.deadline, endAtDeadline });
@@ -113,5 +138,8 @@ export function createSandbox({ catalog, shapes, execute, record, limits, log })
     }
   }
 
-  return { runCode: serialize(runCode) };
+  // Drops a finished subagent's `state` and `$last`.
+  const forget = (agentId) => carriedByAgent.delete(agentId);
+
+  return { runCode: serialize(runCode), forget };
 }

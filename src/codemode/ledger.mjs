@@ -11,7 +11,7 @@ export function createLedger({ file, currentSessionId }) {
     const keptChars = run.trace.reduce((n, t) => n + t.chars, 0);
     appendFileSync(
       file,
-      `${JSON.stringify({ at: new Date(run.started).toISOString(), session: currentSessionId(), ok, ms: Date.now() - run.started, calls: sentCalls(run.trace).length, keptChars, returnedChars: text.length, error, returned: text.slice(0, RETURNED_EXCERPT_CHARS), trace: run.trace })}\n`,
+      `${JSON.stringify({ at: new Date(run.started).toISOString(), session: currentSessionId(), agent: run.agentId, ok, ms: Date.now() - run.started, calls: sentCalls(run.trace).length, keptChars, returnedChars: text.length, error, returned: text.slice(0, RETURNED_EXCERPT_CHARS), trace: run.trace })}\n`,
     );
   };
 }

@@ -48,11 +48,14 @@ function tsType(schema, depth) {
 }
 
 function declaration(f, learned) {
-  const key = qualifiedName(f);
   const returns = learned.returns ?? 'unknown';
-  const methodNotes = learned.byMethod.map(({ method, shape }) => ` * returns when method=${method}: ${shape}`).join('\n');
-  const doc = `/**\n * ${oneLine(f.description, DESCRIPTION_CHARS)}${methodNotes ? `\n${methodNotes}` : ''}${returns === 'unknown' && !learned.byMethod.length ? '\n * Return shape not learned yet: inspect a small sample first.' : ''}\n */`;
-  return `${doc}\n${key}(input: ${tsType(f.schema, 1)}): Promise<${returns}>;`;
+  const notes = [
+    f.renamed && `Copilot tool ${f.name}, renamed to avoid a name clash.`,
+    ...learned.byMethod.map(({ method, shape }) => `returns when method=${method}: ${shape}`),
+    returns === 'unknown' && !learned.byMethod.length && 'Return shape not learned yet: inspect a small sample first.',
+  ].filter(Boolean);
+  const doc = [oneLine(f.description, DESCRIPTION_CHARS), ...notes].map((line) => ` * ${line}`).join('\n');
+  return `/**\n${doc}\n */\n${qualifiedName(f)}(input: ${tsType(f.schema, 1)}): Promise<${returns}>;`;
 }
 
 const words = (s) =>
@@ -62,10 +65,12 @@ const words = (s) =>
     .split(/[^a-z0-9]+/)
     .filter((w) => w.length > 1);
 
+// Each namespace with its function count, and its server when the name differs from it.
 function namespaceHeader(fns) {
-  const counts = {};
-  for (const f of fns) counts[f.ns] = (counts[f.ns] ?? 0) + 1;
-  return `// Namespaces: ${Object.entries(counts).map(([ns, n]) => `${ns} (${n})`).join(', ')}`;
+  const namespaces = new Map();
+  for (const f of fns) namespaces.set(f.ns, { count: (namespaces.get(f.ns)?.count ?? 0) + 1, server: f.server });
+  const label = ([ns, { count, server }]) => (server && server !== ns ? `${ns} (${count}, server "${server}")` : `${ns} (${count})`);
+  return `// Namespaces: ${[...namespaces].map(label).join(', ')}`;
 }
 
 // Name matches count most, then description, then parameter names.

@@ -30,3 +30,6 @@ export const failureText = (message, run) =>
     completed: run.trace.filter((t) => t.ok).map((t) => t.fn).slice(0, MAX_COMPLETED_LISTED),
     ...nonEmpty(leftBehind(run)),
   });
+
+// A failed tool result, as Copilot expects it from a tool handler.
+export const toolFailure = (text, error) => ({ textResultForLlm: text, resultType: 'failure', error });

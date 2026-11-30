@@ -3684,8 +3684,66 @@ import { mkdirSync, readFileSync as readFileSync3 } from "node:fs";
 import path3 from "node:path";
 import { fileURLToPath } from "node:url";
 
+// src/codemode/agents.mjs
+var FULL_TOOLSET_AGENT_TYPES = ["general-purpose", "task"];
+var PRIMARY_ALIASES = { execute: ["bash", "powershell"], read: ["view"], edit: ["edit", "create"], search: ["grep", "glob"], web: ["web_fetch"] };
+var COMPATIBLE_ALIASES = { shell: "execute", bash: "execute", powershell: "execute", notebookread: "read", multiedit: "edit", write: "edit", notebookedit: "edit", grep: "search", glob: "search", websearch: "web", webfetch: "web" };
+function expand(entry) {
+  const name = entry.toLowerCase();
+  return [name, ...PRIMARY_ALIASES[COMPATIBLE_ALIASES[name] ?? name] ?? []];
+}
+function allowedBy(list) {
+  if (list === null) return () => true;
+  const entries = new Set(list.flatMap(expand));
+  const listed = (name) => entries.has(name.toLowerCase());
+  return (f) => listed("*") || listed(f.name) || f.server !== void 0 && (listed(`${f.server}/${f.tool}`) || listed(`${f.server}/*`));
+}
+var SUBAGENT_ENDED_EVENTS = ["subagent.completed", "subagent.failed"];
+function createAgentScopes() {
+  const lists = /* @__PURE__ */ new Map();
+  const ended = (event) => lists.delete(event.agentId);
+  const handlers2 = {
+    "subagent.started": (event) => {
+      if (FULL_TOOLSET_AGENT_TYPES.includes(event.data?.agentType)) lists.set(event.agentId, null);
+    },
+    "subagent.selected": (event) => lists.set(event.agentId, event.data?.tools ?? null),
+    ...Object.fromEntries(SUBAGENT_ENDED_EVENTS.map((type) => [type, ended]))
+  };
+  function observe(event) {
+    if (event.agentId) handlers2[event.type]?.(event);
+  }
+  return {
+    events: Object.keys(handlers2),
+    observe,
+    // Rebuilds the lists from the session history, for subagents that started before this
+    // extension listened.
+    replay: (history) => history.forEach(observe),
+    // { kind: 'allowed', fns } with the catalog functions `agentId` may call (the whole catalog
+    // for the main agent), or { kind: 'unknown-agent', message }.
+    scope(fns, agentId) {
+      if (agentId === void 0) return { kind: "allowed", fns };
+      if (!lists.has(agentId)) return { kind: "unknown-agent", message: `run_code does not know which tools subagent ${agentId} may use, so it will not run.` };
+      const allowed = allowedBy(lists.get(agentId));
+      return { kind: "allowed", fns: new Map([...fns].filter(([, f]) => allowed(f))) };
+    }
+  };
+}
+
+// src/codemode/sandbox-names.mjs
+var RUN_CODE_GLOBALS = ["state", "$last", "console", "callTool"];
+var HELPER_PREFIX = "__";
+var QUICKJS_GLOBALS = [
+  ...["AggregateError", "Array", "ArrayBuffer", "BigInt", "BigInt64Array", "BigUint64Array", "Boolean", "DataView", "Date", "Error", "EvalError", "FinalizationRegistry"],
+  ...["Float16Array", "Float32Array", "Float64Array", "Function", "Infinity", "Int16Array", "Int32Array", "Int8Array", "InternalError", "Iterator", "JSON", "Map", "Math"],
+  ...["NaN", "Number", "Object", "Promise", "Proxy", "RangeError", "ReferenceError", "Reflect", "RegExp", "Set", "SharedArrayBuffer", "String", "Symbol", "SyntaxError"],
+  ...["TypeError", "URIError", "Uint16Array", "Uint32Array", "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet", "decodeURI", "decodeURIComponent"],
+  ...["encodeURI", "encodeURIComponent", "escape", "eval", "globalThis", "isFinite", "isNaN", "parseFloat", "parseInt", "undefined", "unescape"]
+];
+var SANDBOX_GLOBALS = /* @__PURE__ */ new Set([...RUN_CODE_GLOBALS, ...QUICKJS_GLOBALS]);
+var isSandboxName = (name) => SANDBOX_GLOBALS.has(name) || name.startsWith(HELPER_PREFIX);
+
 // src/codemode/syntax.mjs
-var RESERVED = /* @__PURE__ */ new Set(["break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export", "extends", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "return", "super", "switch", "this", "throw", "try", "typeof", "var", "void", "while", "with", "yield", "let", "static", "enum", "await", "implements", "package", "protected", "interface", "private", "public"]);
+var RESERVED = /* @__PURE__ */ new Set(["then", "null", "true", "false", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export", "extends", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "return", "super", "switch", "this", "throw", "try", "typeof", "var", "void", "while", "with", "yield", "let", "static", "enum", "await", "implements", "package", "protected", "interface", "private", "public"]);
 var SAFE_KEY = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 var ident = (s) => {
   let id = String(s).replace(/[^A-Za-z0-9_$]/g, "_");
@@ -3701,16 +3759,53 @@ var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // src/codemode/catalog.mjs
 var SELF = /* @__PURE__ */ new Set(["run_code", "search_functions"]);
 var BUILTINS = /* @__PURE__ */ new Set(["view", "grep", "glob", "powershell", "bash", "web_fetch", "edit", "create"]);
+var BUILTIN_NAMESPACE = "builtin";
+var isReservedNamespace = (id) => id === BUILTIN_NAMESPACE || isSandboxName(id);
 var CACHE_MS = 15e3;
 var READY_ATTEMPTS = 40;
 var READY_DELAY_MS = 250;
 var qualifiedName = ({ ns, fn }) => `${ns}.${fn}`;
 var namespacesOf = (fns) => [...new Set([...fns.values()].map((f) => f.ns))];
-function placeOf(tool) {
-  if (SELF.has(tool.name)) return null;
-  if (tool.mcpServerName) return { ns: ident(tool.mcpServerName), fn: ident(tool.mcpToolName ?? tool.name) };
-  if (BUILTINS.has(tool.name)) return { ns: "builtin", fn: ident(tool.name) };
-  return null;
+var isExposed = (tool) => !SELF.has(tool.name) && (Boolean(tool.mcpServerName) || BUILTINS.has(tool.name));
+function unused(base, used) {
+  let name = base;
+  for (let n = 2; used.has(name); n++) name = `${base}_${n}`;
+  return name;
+}
+function assignNames(raws, { reserved, taken }) {
+  const isKept = (raw) => ident(raw) === raw && !reserved(raw);
+  const names = new Map(raws.filter(isKept).map((raw) => [raw, raw]));
+  const used = /* @__PURE__ */ new Set([...taken, ...names.values()]);
+  for (const raw of raws.filter((r) => !isKept(r)).sort()) {
+    const id = ident(raw);
+    const name = unused(reserved(id) ? `${id.replace(/^_+/, "")}_mcp` : id, used);
+    names.set(raw, name);
+    used.add(name);
+  }
+  return names;
+}
+function placeTools(tools) {
+  const exposed = tools.filter(isExposed);
+  const servers = [...new Set(exposed.map((t) => t.mcpServerName).filter(Boolean))];
+  const namespaces = assignNames(servers, { reserved: isReservedNamespace, taken: [BUILTIN_NAMESPACE] });
+  const namespaceOf = (t) => t.mcpServerName ? namespaces.get(t.mcpServerName) : BUILTIN_NAMESPACE;
+  const toolNameOf = (t) => t.mcpToolName ?? t.name;
+  const functions = new Map(
+    [...new Set(exposed.map(namespaceOf))].map((ns) => {
+      const inNamespace = exposed.filter((t) => namespaceOf(t) === ns).map(toolNameOf);
+      return [ns, assignNames(inNamespace, { reserved: () => false, taken: [] })];
+    })
+  );
+  const places = exposed.map((t) => {
+    const ns = namespaceOf(t);
+    const fn = functions.get(ns).get(toolNameOf(t));
+    return { tool: t, ns, fn, server: t.mcpServerName, toolName: toolNameOf(t), renamed: fn !== ident(toolNameOf(t)) };
+  });
+  return {
+    places,
+    renamedNamespaces: servers.filter((s) => namespaces.get(s) !== ident(s)).map((server) => ({ server, namespace: namespaces.get(server) })),
+    renamedFunctions: places.filter((p) => p.renamed).map((p) => ({ tool: p.tool.name, function: qualifiedName(p) }))
+  };
 }
 function createCatalog({ currentTools, log: log2 }) {
   let cache = { fns: /* @__PURE__ */ new Map(), at: 0 };
@@ -3725,12 +3820,15 @@ function createCatalog({ currentTools, log: log2 }) {
   async function load() {
     if (Date.now() - cache.at < CACHE_MS && cache.fns.size) return cache.fns;
     const tools = await readTools();
-    const fns = /* @__PURE__ */ new Map();
-    for (const t of tools ?? []) {
-      const place = placeOf(t);
-      if (!place) continue;
-      fns.set(qualifiedName(place), { ...place, name: t.name, description: t.description ?? "", schema: t.input_schema ?? { type: "object" }, deferred: !!t.deferLoading });
-    }
+    const { places, renamedNamespaces, renamedFunctions } = placeTools(tools ?? []);
+    renamedNamespaces.forEach((r) => log2("namespace renamed", r));
+    renamedFunctions.forEach((r) => log2("function renamed", r));
+    const fns = new Map(
+      places.map(({ tool: t, ns, fn, server, toolName, renamed }) => [
+        qualifiedName({ ns, fn }),
+        { ns, fn, server, tool: toolName, renamed, name: t.name, description: t.description ?? "", schema: t.input_schema ?? { type: "object" }, deferred: !!t.deferLoading }
+      ])
+    );
     cache = { fns, at: Date.now() };
     log2("catalog", { tools: tools?.length ?? 0, exposed: fns.size, deferred: [...fns.values()].filter((f) => f.deferred).length });
     return fns;
@@ -3782,7 +3880,7 @@ function createLedger({ file, currentSessionId }) {
     const keptChars = run.trace.reduce((n, t) => n + t.chars, 0);
     appendFileSync(
       file,
-      `${JSON.stringify({ at: new Date(run.started).toISOString(), session: currentSessionId(), ok, ms: Date.now() - run.started, calls: sentCalls(run.trace).length, keptChars, returnedChars: text.length, error, returned: text.slice(0, RETURNED_EXCERPT_CHARS), trace: run.trace })}
+      `${JSON.stringify({ at: new Date(run.started).toISOString(), session: currentSessionId(), agent: run.agentId, ok, ms: Date.now() - run.started, calls: sentCalls(run.trace).length, keptChars, returnedChars: text.length, error, returned: text.slice(0, RETURNED_EXCERPT_CHARS), trace: run.trace })}
 `
     );
   };
@@ -3792,6 +3890,27 @@ function createLedger({ file, currentSessionId }) {
 import { appendFileSync as appendFileSync2 } from "node:fs";
 var createLog = (file) => (...parts) => appendFileSync2(file, `${(/* @__PURE__ */ new Date()).toISOString()} ${parts.map((p) => typeof p === "string" ? p : JSON.stringify(p)).join(" ")}
 `);
+
+// src/codemode/run-result.mjs
+var MAX_COMPLETED_LISTED = 20;
+var countByFunction = (entries) => entries.reduce((counts, t) => ({ ...counts, [t.fn]: (counts[t.fn] ?? 0) + 1 }), {});
+var nonEmpty = (fields) => Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== void 0 && (typeof v !== "object" || Object.keys(v).length)));
+var leftBehind = (run) => ({ cancelled: countByFunction(run.trace.filter(isCancelled)), unfinished: countByFunction(run.trace.filter(isUnfinished)) });
+var withRawResult = (json, rest) => `{"result":${json},${JSON.stringify(rest).slice(1)}`;
+function successText(json, run, { returnChars, truncationHint, warnings }) {
+  const truncated = json.length > returnChars ? { totalChars: json.length, hint: truncationHint } : void 0;
+  const result = truncated ? JSON.stringify(`${json.slice(0, returnChars)}\u2026`) : json;
+  const failed2 = run.trace.filter(isFailed).map((t) => `${t.fn}: ${t.type}`);
+  return withRawResult(result, nonEmpty({ logs: run.logs, calls: sentCalls(run.trace).length, failed: failed2, truncated, ...leftBehind(run), warnings }));
+}
+var failureText = (message, run) => JSON.stringify({
+  error: message,
+  ...nonEmpty({ logs: run.logs }),
+  calls: sentCalls(run.trace).length,
+  completed: run.trace.filter((t) => t.ok).map((t) => t.fn).slice(0, MAX_COMPLETED_LISTED),
+  ...nonEmpty(leftBehind(run))
+});
+var toolFailure = (text, error) => ({ textResultForLlm: text, resultType: "failure", error });
 
 // node_modules/@jitl/quickjs-singlefile-mjs-release-sync/dist/index.mjs
 var variant = { type: "sync", importFFI: () => Promise.resolve().then(() => (init_ffi(), ffi_exports)).then((mod) => mod.QuickJSFFI), importModuleLoader: () => Promise.resolve().then(() => (init_emscripten_module_Q67P5WYC(), emscripten_module_Q67P5WYC_exports)).then((mod) => mod.default) };
@@ -3808,6 +3927,10 @@ async function newQuickJSWASMModuleFromVariant(variantOrPromise) {
 function smartUnwrap(val) {
   return val && "default" in val && val.default ? val.default && "default" in val.default && val.default.default ? val.default.default : val.default : val;
 }
+
+// src/inner-call-id.mjs
+var SEPARATOR = "/";
+var innerCallId = (callId, n) => `${callId}${SEPARATOR}${n}`;
 
 // src/codemode/text.mjs
 var oneLine = (s, max) => {
@@ -3899,19 +4022,20 @@ function parseJson(text) {
     return text;
   }
 }
-function createInvoker({ fns, trace, execute, shapes: shapes2, limits, log: log2, signal }) {
+function createInvoker({ fns, trace, execute, shapes: shapes2, limits, log: log2, signal, callId }) {
   const limiter = createLimiter(limits.concurrency, signal);
+  const idOfCall = (n) => callId === void 0 ? void 0 : innerCallId(callId, n);
   return async function invoke(ns, fn, args) {
     if (signal.aborted) throw signal.reason;
     const entry = ns ? findByQualifiedName(fns, ns, fn) : findByToolName(fns, fn);
     if (trace.length >= limits.maxCalls) throw new Error(`Call budget exhausted (${limits.maxCalls} calls per run)`);
-    const t = { fn: qualifiedName(entry), method: args?.method, ms: 0, chars: 0, ok: false, type: CALL_STATUS.queued };
+    const t = { fn: qualifiedName(entry), toolCallId: idOfCall(trace.length + 1), method: args?.method, ms: 0, chars: 0, ok: false, type: CALL_STATUS.queued };
     trace.push(t);
     await limiter.acquire({ onCancel: () => t.type = CALL_STATUS.cancelled });
     const t0 = Date.now();
     try {
       t.type = CALL_STATUS.sent;
-      const raw = await withTimeout(execute({ name: entry.name, arguments: args ?? {} }), limits.callTimeoutMs).catch((err) => {
+      const raw = await withTimeout(execute({ name: entry.name, arguments: args ?? {}, toolCallId: t.toolCallId }), limits.callTimeoutMs).catch((err) => {
         const failure = callFailure(err, t.fn, limits.callTimeoutMs);
         t.type = failure.type;
         throw failure.error;
@@ -4107,26 +4231,6 @@ async function evaluate(QuickJS, { js, fns, invoke, run, carried, limits, contro
   return { outcome, teardownError: teardown(vm, runtime, deferreds) };
 }
 
-// src/codemode/run-result.mjs
-var MAX_COMPLETED_LISTED = 20;
-var countByFunction = (entries) => entries.reduce((counts, t) => ({ ...counts, [t.fn]: (counts[t.fn] ?? 0) + 1 }), {});
-var nonEmpty = (fields) => Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== void 0 && (typeof v !== "object" || Object.keys(v).length)));
-var leftBehind = (run) => ({ cancelled: countByFunction(run.trace.filter(isCancelled)), unfinished: countByFunction(run.trace.filter(isUnfinished)) });
-var withRawResult = (json, rest) => `{"result":${json},${JSON.stringify(rest).slice(1)}`;
-function successText(json, run, { returnChars, truncationHint, warnings }) {
-  const truncated = json.length > returnChars ? { totalChars: json.length, hint: truncationHint } : void 0;
-  const result = truncated ? JSON.stringify(`${json.slice(0, returnChars)}\u2026`) : json;
-  const failed2 = run.trace.filter(isFailed).map((t) => `${t.fn}: ${t.type}`);
-  return withRawResult(result, nonEmpty({ logs: run.logs, calls: sentCalls(run.trace).length, failed: failed2, truncated, ...leftBehind(run), warnings }));
-}
-var failureText = (message, run) => JSON.stringify({
-  error: message,
-  ...nonEmpty({ logs: run.logs }),
-  calls: sentCalls(run.trace).length,
-  completed: run.trace.filter((t) => t.ok).map((t) => t.fn).slice(0, MAX_COMPLETED_LISTED),
-  ...nonEmpty(leftBehind(run))
-});
-
 // src/codemode/serial.mjs
 function serialize(fn) {
   let queue = Promise.resolve();
@@ -4142,6 +4246,8 @@ function serialize(fn) {
 var CANCELLED = "Run cancelled: Copilot aborted the run_code call";
 var HINT_IN_LAST = "Return a narrower projection; the full value is in $last for the next run.";
 var HINT_NARROWER = "Return a narrower projection.";
+var MAIN_AGENT = /* @__PURE__ */ Symbol("main agent");
+var EMPTY_CARRY = Object.freeze({ state: "{}", last: "null" });
 var fitsCarry = (json, limits) => json.length <= limits.carryChars;
 var overLimit = (json, limits) => `${json.length} characters is over the ${limits.carryChars} limit`;
 function watchRun(controller, { cancel, deadline, endAtDeadline }) {
@@ -4159,9 +4265,14 @@ function spentReason(module, teardownError, limits) {
   const wasmBytes = module.getWasmMemory().buffer.byteLength;
   return wasmBytes > limits.memoryBytes ? { wasmBytes } : void 0;
 }
-function createSandbox({ catalog: catalog2, shapes: shapes2, execute, record, limits, log: log2 }) {
+function createSandbox({ toolsFor: toolsFor2, shapes: shapes2, execute, record, limits, log: log2 }) {
   let quickjs = newQuickJSWASMModuleFromVariant(src_default);
-  const carried = { state: "{}", last: "null" };
+  const carriedByAgent = /* @__PURE__ */ new Map();
+  function carriedFor(agentId) {
+    const key = agentId ?? MAIN_AGENT;
+    if (!carriedByAgent.has(key)) carriedByAgent.set(key, { ...EMPTY_CARRY });
+    return carriedByAgent.get(key);
+  }
   function renewIfSpent(module, teardownError) {
     const reason = spentReason(module, teardownError, limits);
     if (!reason) return;
@@ -4171,9 +4282,9 @@ function createSandbox({ catalog: catalog2, shapes: shapes2, execute, record, li
   function fail(message, run) {
     const text = failureText(message, run);
     record({ ok: false, run, text, error: message });
-    return { textResultForLlm: text, resultType: "failure", error: message };
+    return toolFailure(text, message);
   }
-  function succeed({ json, state }, run) {
+  function succeed({ json, state }, run, carried) {
     const keepState = fitsCarry(state, limits);
     const keepLast = fitsCarry(json, limits);
     if (keepState) carried.state = state;
@@ -4187,7 +4298,17 @@ function createSandbox({ catalog: catalog2, shapes: shapes2, execute, record, li
     return text;
   }
   async function runScript(code, { run, controller, endAtDeadline }) {
-    const fns = await catalog2.load();
+    const scope = await toolsFor2(run.agentId);
+    switch (scope.kind) {
+      case "allowed":
+        return runWithTools(code, scope.fns, { run, controller, endAtDeadline });
+      case "unknown-agent":
+        return fail(scope.message, run);
+      default:
+        throw new Error(`Unknown agent scope: ${scope.kind}`);
+    }
+  }
+  async function runWithTools(code, fns, { run, controller, endAtDeadline }) {
     let js;
     try {
       js = toJs(normalizeCode(code));
@@ -4196,25 +4317,25 @@ function createSandbox({ catalog: catalog2, shapes: shapes2, execute, record, li
     }
     const module = await quickjs;
     if (controller.signal.aborted) return fail(controller.signal.reason.message, run);
-    const invoke = createInvoker({ fns, trace: run.trace, execute, shapes: shapes2, limits, log: log2, signal: controller.signal });
+    const invoke = createInvoker({ fns, trace: run.trace, execute, shapes: shapes2, limits, log: log2, signal: controller.signal, callId: run.callId });
+    const carried = carriedFor(run.agentId);
     const { outcome, teardownError } = await evaluate(module, { js, fns, invoke, run, carried, limits, controller, endAtDeadline });
     renewIfSpent(module, teardownError);
     switch (outcome.kind) {
       case "failed":
         return fail(outcome.error, run);
       case "returned":
-        return succeed(outcome, run);
+        return succeed(outcome, run, carried);
       case "carried-unloadable":
-        carried.state = "{}";
-        carried.last = "null";
+        Object.assign(carried, EMPTY_CARRY);
         return fail(outcome.error, run);
       default:
         throw new Error(`Unknown run outcome: ${outcome.kind}`);
     }
   }
-  async function runCode({ code }, { signal: cancel } = {}) {
+  async function runCode({ code }, { signal: cancel, agentId, toolCallId } = {}) {
     const started = Date.now();
-    const run = { started, deadline: started + limits.wallMs, trace: [], logs: [] };
+    const run = { started, deadline: started + limits.wallMs, agentId, callId: toolCallId, trace: [], logs: [] };
     const controller = new AbortController();
     const endAtDeadline = () => controller.abort(new Error(`Wall-clock limit of ${limits.wallMs / 1e3} s reached`));
     const stopWatching = watchRun(controller, { cancel, deadline: run.deadline, endAtDeadline });
@@ -4224,7 +4345,8 @@ function createSandbox({ catalog: catalog2, shapes: shapes2, execute, record, li
       stopWatching();
     }
   }
-  return { runCode: serialize(runCode) };
+  const forget = (agentId) => carriedByAgent.delete(agentId);
+  return { runCode: serialize(runCode), forget };
 }
 
 // src/codemode/sdk.mjs
@@ -4282,21 +4404,24 @@ function tsType(schema, depth) {
   }
 }
 function declaration(f, learned) {
-  const key = qualifiedName(f);
   const returns = learned.returns ?? "unknown";
-  const methodNotes = learned.byMethod.map(({ method, shape }) => ` * returns when method=${method}: ${shape}`).join("\n");
-  const doc = `/**
- * ${oneLine(f.description, DESCRIPTION_CHARS)}${methodNotes ? `
-${methodNotes}` : ""}${returns === "unknown" && !learned.byMethod.length ? "\n * Return shape not learned yet: inspect a small sample first." : ""}
- */`;
-  return `${doc}
-${key}(input: ${tsType(f.schema, 1)}): Promise<${returns}>;`;
+  const notes = [
+    f.renamed && `Copilot tool ${f.name}, renamed to avoid a name clash.`,
+    ...learned.byMethod.map(({ method, shape }) => `returns when method=${method}: ${shape}`),
+    returns === "unknown" && !learned.byMethod.length && "Return shape not learned yet: inspect a small sample first."
+  ].filter(Boolean);
+  const doc = [oneLine(f.description, DESCRIPTION_CHARS), ...notes].map((line) => ` * ${line}`).join("\n");
+  return `/**
+${doc}
+ */
+${qualifiedName(f)}(input: ${tsType(f.schema, 1)}): Promise<${returns}>;`;
 }
 var words = (s) => String(s ?? "").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1);
 function namespaceHeader(fns) {
-  const counts = {};
-  for (const f of fns) counts[f.ns] = (counts[f.ns] ?? 0) + 1;
-  return `// Namespaces: ${Object.entries(counts).map(([ns, n]) => `${ns} (${n})`).join(", ")}`;
+  const namespaces = /* @__PURE__ */ new Map();
+  for (const f of fns) namespaces.set(f.ns, { count: (namespaces.get(f.ns)?.count ?? 0) + 1, server: f.server });
+  const label = ([ns, { count, server }]) => server && server !== ns ? `${ns} (${count}, server "${server}")` : `${ns} (${count})`;
+  return `// Namespaces: ${[...namespaces].map(label).join(", ")}`;
 }
 function relevance(f, queryWords) {
   const name = new Set(words(`${f.ns} ${f.fn}`));
@@ -4360,21 +4485,44 @@ mkdirSync(config.dataDir, { recursive: true });
 var log = createLog(config.files.log);
 var session;
 var catalog = createCatalog({ currentTools: async () => (await session.rpc.tools.getCurrentMetadata())?.tools, log });
+var scopes = createAgentScopes();
+var historyReplayed;
+var historyRead = new Promise((resolve) => {
+  historyReplayed = resolve;
+});
+var toolsFor = async (agentId) => {
+  await historyRead;
+  return scopes.scope(await catalog.load(), agentId);
+};
 var shapes = createShapeStore(config.files.shapes);
 var sandbox = createSandbox({
-  catalog,
+  toolsFor,
   shapes,
   execute: (request) => session.rpc.tools.execute(request),
   record: createLedger({ file: config.files.ledger, currentSessionId: () => session?.sessionId }),
   limits: config.limits,
   log
 });
+async function searchFor(args, invocation) {
+  const scope = await toolsFor(invocation?.agentId);
+  switch (scope.kind) {
+    case "allowed":
+      return searchFunctions(scope.fns, shapes, args ?? {});
+    case "unknown-agent":
+      return toolFailure(scope.message, scope.message);
+    default:
+      throw new Error(`Unknown agent scope: ${scope.kind}`);
+  }
+}
 var manifest = JSON.parse(readFileSync3(path3.join(here, "extension.json"), "utf8"));
 var handlers = {
   run_code: (args, invocation) => sandbox.runCode(args ?? {}, invocation),
-  search_functions: async (args) => searchFunctions(await catalog.load(), shapes, args ?? {})
+  search_functions: searchFor
 };
 session = await sdk.joinSession({
   tools: manifest.tools.map((t) => ({ ...t, handler: handlers[t.name] }))
 });
+for (const type of scopes.events) session.on(type, scopes.observe);
+for (const type of SUBAGENT_ENDED_EVENTS) session.on(type, (event) => sandbox.forget(event.agentId));
+Promise.resolve().then(() => session.getEvents()).then(scopes.replay).catch((err) => log("session history unreadable", err.message)).finally(historyReplayed);
 log("joined", { node: process.version, strip: typeof nodeModule2.stripTypeScriptTypes, session: session.sessionId });
