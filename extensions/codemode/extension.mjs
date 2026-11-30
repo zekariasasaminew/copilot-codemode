@@ -4016,42 +4016,29 @@ function bindLog(vm, logs, limit) {
   vm.setProp(vm.global, "__log", logFn);
   logFn.dispose();
 }
-var abortedBy = (signal) => new Promise((resolve) => signal.aborted ? resolve({ kind: "aborted" }) : signal.addEventListener("abort", () => resolve({ kind: "aborted" }), { once: true }));
-var race = (settled, signal) => Promise.race([settled.then((result) => ({ kind: "settled", result })), abortedBy(signal)]);
+var aborted = (signal) => new Promise((resolve) => signal.aborted ? resolve() : signal.addEventListener("abort", () => resolve(), { once: true }));
 var failed = (error) => ({ kind: "failed", error });
-function readSettled(vm, result) {
-  if (result.error) {
-    const e = vm.dump(result.error);
-    result.error.dispose();
-    return failed(describeError(e));
-  }
-  const read = (key) => vm.getProp(result.value, key).consume((h) => vm.getString(h));
-  const returned = { kind: "returned", json: read("v"), state: read("s") };
-  result.value.dispose();
-  return returned;
-}
-function takeOutcome(vm, raced, signal) {
-  switch (raced.kind) {
-    case "aborted":
-      return failed(signal.reason.message);
-    case "settled":
-      if (!signal.aborted) return readSettled(vm, raced.result);
-      (raced.result.value ?? raced.result.error).dispose();
-      return failed(signal.reason.message);
-    default:
-      throw new Error(`Unknown race result: ${raced.kind}`);
-  }
+function startProgram(vm, js) {
+  return new Promise((resolve) => {
+    const program = vm.unwrapResult(vm.evalCode(`(__done, __failed) => ${wrapProgram(js)}.then((r) => __done(r.v, r.s), __failed)`, "run_code.js"));
+    const done = vm.newFunction("done", (v, s) => resolve({ kind: "returned", json: vm.getString(v), state: vm.getString(s) }));
+    const fail = vm.newFunction("failed", (e) => resolve(failed(describeError(vm.dump(e)))));
+    try {
+      vm.unwrapResult(vm.callFunction(program, vm.undefined, done, fail)).dispose();
+    } finally {
+      [program, done, fail].forEach((h) => h.dispose());
+    }
+  });
 }
 async function runProgram(vm, runtime, { js, fns, carried, signal, fail }) {
   vm.unwrapResult(vm.evalCode(PRELUDE)).dispose();
   vm.unwrapResult(vm.evalCode(`${namespaceSetup(fns)}
 globalThis.state = JSON.parse(${JSON.stringify(carried.state)});
 globalThis.$last = JSON.parse(${JSON.stringify(carried.last)});`)).dispose();
-  const promiseHandle = vm.unwrapResult(vm.evalCode(wrapProgram(js), "run_code.js"));
-  const settled = vm.resolvePromise(promiseHandle);
-  promiseHandle.dispose();
+  const settled = startProgram(vm, js);
   runJobs(vm, runtime, fail);
-  return takeOutcome(vm, await race(settled, signal), signal);
+  const outcome = await Promise.race([settled, aborted(signal)]);
+  return signal.aborted ? failed(signal.reason.message) : outcome;
 }
 function teardown(vm, runtime, deferreds) {
   try {

@@ -90,6 +90,12 @@ describe('run_code when a rejected Promise.all leaves calls pending', { concurre
 describe('run_code when the wall-clock limit ends a run with calls pending', { concurrency: true }, () => {
   const env = { CODEMODE_WALL_MS: '300' };
 
+  it('should tear down cleanly when the wall clock interrupts a CPU-bound script', async () => {
+    const { ext } = await runToEnd('for (;;) {}', { env });
+
+    assert.doesNotMatch(ext.extensionLog(), /recycled/);
+  });
+
   it('should fail with the wall-clock error', async () => {
     const { out } = await runToEnd(FAN_OUT, { env });
 

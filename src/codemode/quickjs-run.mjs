@@ -15,8 +15,8 @@ globalThis.callTool = async (name, input = {}) => JSON.parse(await __call('', St
 
 const namespaceSetup = (fns) => namespacesOf(fns).map((ns) => `globalThis[${JSON.stringify(ns)}] = __mk(${JSON.stringify(ns)});`).join('\n');
 
-// Serializes the result and `state` once, inside QuickJS, and hands the host two JSON
-// strings; a value JSON cannot represent fails the run. `js` stays on the first line so
+// Serializes the result and `state` once, inside QuickJS, into two JSON strings; a value
+// JSON cannot represent fails the run. `js` stays on the first line so
 // stack traces keep the script's line numbers.
 const wrapProgram = (js) => `(async () => { const __r = await ${js}();
   const __json = (v, name, rule) => {
@@ -87,41 +87,24 @@ function bindLog(vm, logs, limit) {
   logFn.dispose();
 }
 
-const abortedBy = (signal) =>
-  new Promise((resolve) => (signal.aborted ? resolve({ kind: 'aborted' }) : signal.addEventListener('abort', () => resolve({ kind: 'aborted' }), { once: true })));
-
-// Whichever comes first: the script's promise settling, or the run's signal aborting.
-const race = (settled, signal) => Promise.race([settled.then((result) => ({ kind: 'settled', result })), abortedBy(signal)]);
+const aborted = (signal) => new Promise((resolve) => (signal.aborted ? resolve() : signal.addEventListener('abort', () => resolve(), { once: true })));
 
 const failed = (error) => ({ kind: 'failed', error });
 
-// The settled script as failed or { kind: 'returned', json, state }, with the result and
-// `state` as JSON text. Disposes the result handle.
-function readSettled(vm, result) {
-  if (result.error) {
-    const e = vm.dump(result.error);
-    result.error.dispose();
-    return failed(describeError(e));
-  }
-  const read = (key) => vm.getProp(result.value, key).consume((h) => vm.getString(h));
-  const returned = { kind: 'returned', json: read('v'), state: read('s') };
-  result.value.dispose();
-  return returned;
-}
-
-// An aborted run fails with the abort's reason, even if the script settled as it was
-// interrupted.
-function takeOutcome(vm, raced, signal) {
-  switch (raced.kind) {
-    case 'aborted':
-      return failed(signal.reason.message);
-    case 'settled':
-      if (!signal.aborted) return readSettled(vm, raced.result);
-      (raced.result.value ?? raced.result.error).dispose();
-      return failed(signal.reason.message);
-    default:
-      throw new Error(`Unknown race result: ${raced.kind}`);
-  }
+// Starts the script. It reports through two host callbacks passed in as arguments, so the
+// script cannot reach them, and each callback reads its values at once, so no QuickJS
+// handle outlives the run. Resolves to failed or { kind: 'returned', json, state }.
+function startProgram(vm, js) {
+  return new Promise((resolve) => {
+    const program = vm.unwrapResult(vm.evalCode(`(__done, __failed) => ${wrapProgram(js)}.then((r) => __done(r.v, r.s), __failed)`, 'run_code.js'));
+    const done = vm.newFunction('done', (v, s) => resolve({ kind: 'returned', json: vm.getString(v), state: vm.getString(s) }));
+    const fail = vm.newFunction('failed', (e) => resolve(failed(describeError(vm.dump(e)))));
+    try {
+      vm.unwrapResult(vm.callFunction(program, vm.undefined, done, fail)).dispose();
+    } finally {
+      [program, done, fail].forEach((h) => h.dispose());
+    }
+  });
 }
 
 async function runProgram(vm, runtime, { js, fns, carried, signal, fail }) {
@@ -129,13 +112,12 @@ async function runProgram(vm, runtime, { js, fns, carried, signal, fail }) {
   // JSON.parse, not a source literal: QuickJS's parser overflows the host stack on values
   // nested a few hundred levels deep, which JSON.parse and JSON.stringify handle.
   vm.unwrapResult(vm.evalCode(`${namespaceSetup(fns)}\nglobalThis.state = JSON.parse(${JSON.stringify(carried.state)});\nglobalThis.$last = JSON.parse(${JSON.stringify(carried.last)});`)).dispose();
-  const promiseHandle = vm.unwrapResult(vm.evalCode(wrapProgram(js), 'run_code.js'));
-  const settled = vm.resolvePromise(promiseHandle);
-  promiseHandle.dispose();
+  const settled = startProgram(vm, js);
   runJobs(vm, runtime, fail);
-  return takeOutcome(vm, await race(settled, signal), signal);
+  const outcome = await Promise.race([settled, aborted(signal)]);
+  // An aborted run fails with the abort's reason, even if the script settled as it was interrupted.
+  return signal.aborted ? failed(signal.reason.message) : outcome;
 }
-
 // Frees every unsettled call promise, then the context and runtime. A promise left alive
 // would fail QuickJS's leak check in runtime.dispose(). Returns the error if teardown failed.
 function teardown(vm, runtime, deferreds) {
