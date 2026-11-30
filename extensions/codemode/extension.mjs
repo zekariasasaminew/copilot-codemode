@@ -3849,17 +3849,19 @@ function createLimiter(concurrency) {
     release: () => waiting.length ? waiting.shift()() : active--
   };
 }
+var unknownFunction = (name, hint) => new Error(`Unknown function ${name}. ${hint}`);
+var namespacesHint = (fns) => `Namespaces: ${namespacesOf(fns).join(", ")}`;
 function findByQualifiedName(fns, ns, fn) {
   const qualified = qualifiedName({ ns, fn });
   const entry = fns.get(qualified);
   if (entry) return entry;
   const siblings = [...fns.values()].filter((f) => f.ns === ns).map((f) => f.fn);
-  throw new Error(`Unknown function ${qualified}.${siblings.length ? ` ${ns} has: ${siblings.slice(0, MAX_SIBLINGS_LISTED).join(", ")}` : ` Namespaces: ${namespacesOf(fns).join(", ")}`}`);
+  throw unknownFunction(qualified, siblings.length ? `${ns} has: ${siblings.slice(0, MAX_SIBLINGS_LISTED).join(", ")}` : namespacesHint(fns));
 }
 function findByToolName(fns, name) {
   const entry = [...fns.values()].find((f) => f.name === name);
   if (entry) return entry;
-  throw new Error(`Unknown function ${name}. Namespaces: ${namespacesOf(fns).join(", ")}`);
+  throw unknownFunction(name, namespacesHint(fns));
 }
 var withTimeout = (promise, ms) => Promise.race([
   promise,
