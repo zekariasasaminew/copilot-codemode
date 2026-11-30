@@ -12,15 +12,11 @@ import { readConfig } from './config.mjs';
 import { createLedger } from './ledger.mjs';
 import { createLog } from './log.mjs';
 import { createSandbox } from './sandbox.mjs';
+import { importSdk } from './sdk.mjs';
 import { searchFunctions } from './search.mjs';
 import { createShapeStore } from './shapes.mjs';
 
-let sdk;
-try {
-  sdk = await import('@microsoft/copilot-sdk/extension');
-} catch {
-  sdk = await import('@github/copilot-sdk/extension');
-}
+const sdk = await importSdk();
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const config = readConfig(process.env);

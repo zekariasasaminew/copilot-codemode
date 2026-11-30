@@ -6,17 +6,18 @@ import { registerHooks } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { BUNDLES } from '../../scripts/bundles.mjs';
 import { readConfig } from '../../src/codemode/config.mjs';
+import { SDK_SPECIFIERS } from '../../src/codemode/sdk.mjs';
 import { queueSession } from './fake-sdk.mjs';
 
 const FAKE_SDK = new URL('./fake-sdk.mjs', import.meta.url).href;
-const SDK_SPECIFIERS = new Set(['@github/copilot-sdk/extension', '@microsoft/copilot-sdk/extension']);
 registerHooks({
-  resolve: (specifier, context, next) => (SDK_SPECIFIERS.has(specifier) ? { url: FAKE_SDK, shortCircuit: true } : next(specifier, context)),
+  resolve: (specifier, context, next) => (SDK_SPECIFIERS.includes(specifier) ? { url: FAKE_SDK, shortCircuit: true } : next(specifier, context)),
 });
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const BUNDLE = pathToFileURL(path.join(ROOT, 'extensions', 'codemode', 'extension.mjs')).href;
+const BUNDLE = pathToFileURL(path.join(ROOT, BUNDLES.codemode.outfile)).href;
 
 const tempDirs = [];
 process.on('exit', () => tempDirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
@@ -43,8 +44,7 @@ function createFakeSession({ tools, sessionId }) {
   const calls = [];
   async function execute(request) {
     calls.push(request);
-    const t = byName.get(request.name);
-    return t ? t.run(request.arguments) : { resultType: 'failure', textResultForLlm: `No tool named ${request.name}` };
+    return byName.get(request.name).run(request.arguments);
   }
   const session = { sessionId, rpc: { tools: { getCurrentMetadata: async () => ({ tools: tools.map((t) => t.metadata) }), execute } } };
   return { session, calls };

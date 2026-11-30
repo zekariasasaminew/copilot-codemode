@@ -1,5 +1,6 @@
 // Bundles each extension (and QuickJS WASM) into a single file, so the plugin needs no npm install.
 import { build } from 'esbuild';
+import { BUNDLES } from './bundles.mjs';
 
 const common = {
   bundle: true,
@@ -12,5 +13,4 @@ const common = {
   logLevel: 'info',
 };
 
-await build({ ...common, entryPoints: ['src/codemode/index.mjs'], outfile: 'extensions/codemode/extension.mjs' });
-await build({ ...common, entryPoints: ['src/guide.mjs'], outfile: 'extensions/codemode-guide/extension.mjs' });
+for (const { entry, outfile } of Object.values(BUNDLES)) await build({ ...common, entryPoints: [entry], outfile });

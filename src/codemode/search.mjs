@@ -1,9 +1,9 @@
+// TypeScript declarations for search_functions, built from each tool's JSON schema and
+// the return shapes learned so far.
 import { qualifiedName } from './catalog.mjs';
 import { arrayType, propertyKey } from './syntax.mjs';
 import { oneLine } from './text.mjs';
 
-// TypeScript declarations for search_functions, built from each tool's JSON schema and
-// the return shapes learned so far.
 const DEFAULT_LIMIT = 6;
 const MAX_LIMIT = 20;
 const DESCRIPTION_CHARS = 400;

@@ -3768,11 +3768,11 @@ function readConfig(env) {
 import { appendFileSync } from "node:fs";
 var RETURNED_EXCERPT_CHARS = 4e3;
 function createLedger({ file, currentSessionId }) {
-  return function record({ ok, started, trace, returnedChars, error, returned }) {
-    const keptChars = trace.reduce((n, t) => n + t.chars, 0);
+  return function record({ ok, run, text, error }) {
+    const keptChars = run.trace.reduce((n, t) => n + t.chars, 0);
     appendFileSync(
       file,
-      `${JSON.stringify({ at: new Date(started).toISOString(), session: currentSessionId(), ok, ms: Date.now() - started, calls: trace.length, keptChars, returnedChars, error, returned: returned?.slice(0, RETURNED_EXCERPT_CHARS), trace })}
+      `${JSON.stringify({ at: new Date(run.started).toISOString(), session: currentSessionId(), ok, ms: Date.now() - run.started, calls: run.trace.length, keptChars, returnedChars: text.length, error, returned: text.slice(0, RETURNED_EXCERPT_CHARS), trace: run.trace })}
 `
     );
   };
@@ -3849,12 +3849,17 @@ function createLimiter(concurrency) {
     release: () => waiting.length ? waiting.shift()() : active--
   };
 }
-function findFunction(fns, ns, fn) {
-  const qualified = ns ? qualifiedName({ ns, fn }) : null;
-  const entry = qualified ? fns.get(qualified) : [...fns.values()].find((f) => f.name === fn);
+function findByQualifiedName(fns, ns, fn) {
+  const qualified = qualifiedName({ ns, fn });
+  const entry = fns.get(qualified);
   if (entry) return entry;
-  const same = [...fns.values()].filter((f) => f.ns === ns).map((f) => f.fn);
-  throw new Error(`Unknown function ${qualified ?? fn}.${same.length ? ` ${ns} has: ${same.slice(0, MAX_SIBLINGS_LISTED).join(", ")}` : ` Namespaces: ${namespacesOf(fns).join(", ")}`}`);
+  const siblings = [...fns.values()].filter((f) => f.ns === ns).map((f) => f.fn);
+  throw new Error(`Unknown function ${qualified}.${siblings.length ? ` ${ns} has: ${siblings.slice(0, MAX_SIBLINGS_LISTED).join(", ")}` : ` Namespaces: ${namespacesOf(fns).join(", ")}`}`);
+}
+function findByToolName(fns, name) {
+  const entry = [...fns.values()].find((f) => f.name === name);
+  if (entry) return entry;
+  throw new Error(`Unknown function ${name}. Namespaces: ${namespacesOf(fns).join(", ")}`);
 }
 var withTimeout = (promise, ms) => Promise.race([
   promise,
@@ -3872,7 +3877,7 @@ function parseJson(text) {
 function createInvoker({ fns, trace, execute, shapes: shapes2, limits, log: log2 }) {
   const limiter = createLimiter(limits.concurrency);
   return async function invoke(ns, fn, args) {
-    const entry = findFunction(fns, ns, fn);
+    const entry = ns ? findByQualifiedName(fns, ns, fn) : findByToolName(fns, fn);
     if (trace.length >= limits.maxCalls) throw new Error(`Call budget exhausted (${limits.maxCalls} calls per run)`);
     const t = { fn: qualifiedName(entry), method: args?.method, ms: 0, chars: 0, ok: false };
     trace.push(t);
@@ -3912,8 +3917,7 @@ ${body}
   return typeof nodeModule.stripTypeScriptTypes === "function" ? nodeModule.stripTypeScriptTypes(wrapped) : wrapped;
 }
 
-// src/codemode/sandbox.mjs
-var MAX_COMPLETED_LISTED = 20;
+// src/codemode/quickjs-run.mjs
 var PRELUDE = `
 const __mk = (ns) => new Proxy({}, { get: (_, fn) => (typeof fn !== 'string' || fn === 'then') ? undefined
   : async (input = {}) => JSON.parse(await __call(ns, fn, JSON.stringify(input ?? {}))) });
@@ -3959,15 +3963,15 @@ function bindLog(vm, logs, limit) {
   logFn.dispose();
 }
 function takeOutcome(vm, res, limits) {
-  if (res.timeout) return { error: `Wall-clock limit of ${limits.wallMs / 1e3} s reached` };
+  if (res.timeout) return { kind: "failed", error: `Wall-clock limit of ${limits.wallMs / 1e3} s reached` };
   if (res.error) {
     const e = vm.dump(res.error);
     res.error.dispose();
-    return { error: describeError(e) };
+    return { kind: "failed", error: describeError(e) };
   }
   const out = JSON.parse(vm.getString(res.value));
   res.value.dispose();
-  return { value: out.v, state: JSON.stringify(out.s ?? {}) };
+  return { kind: "returned", value: out.v, state: JSON.stringify(out.s ?? {}) };
 }
 async function runProgram(vm, runtime, { js, fns, carried, limits }) {
   vm.unwrapResult(vm.evalCode(PRELUDE)).dispose();
@@ -3980,13 +3984,7 @@ globalThis.$last = ${carried.last};`)).dispose();
   runtime.executePendingJobs();
   return takeOutcome(vm, await Promise.race([settled, sleep(limits.wallMs).then(() => ({ timeout: true }))]), limits);
 }
-function carryState(carried, outcome, limits) {
-  if (outcome.state !== void 0 && outcome.state.length <= limits.carryChars) carried.state = outcome.state;
-}
-function carryLast(carried, full, limits) {
-  carried.last = full.length <= limits.carryChars ? full : "null";
-}
-async function evaluate(QuickJS, js, { fns, invoke, run, carried, limits }) {
+async function evaluate(QuickJS, { js, fns, invoke, run, carried, limits, keepState }) {
   const runtime = QuickJS.newRuntime();
   runtime.setMemoryLimit(limits.memoryBytes);
   runtime.setMaxStackSize(limits.stackBytes);
@@ -3997,16 +3995,19 @@ async function evaluate(QuickJS, js, { fns, invoke, run, carried, limits }) {
   bindLog(vm, run.logs, limits.logChars);
   try {
     const outcome = await runProgram(vm, runtime, { js, fns, carried, limits });
-    carryState(carried, outcome, limits);
+    if (outcome.kind === "returned") keepState(outcome.state);
     return outcome;
   } catch (err) {
-    return { error: err.message };
+    return { kind: "failed", error: err.message };
   } finally {
     alive = false;
     vm.dispose();
     runtime.dispose();
   }
 }
+
+// src/codemode/run-result.mjs
+var MAX_COMPLETED_LISTED = 20;
 var logsOf = (run) => run.logs.length ? { logs: run.logs } : {};
 function successText(value, full, run, limits) {
   let result = value;
@@ -4019,13 +4020,21 @@ function successText(value, full, run, limits) {
   return JSON.stringify({ result, ...logsOf(run), calls: run.trace.length, ...failed.length ? { failed } : {}, ...truncated ? { truncated } : {} });
 }
 var failureText = (message, run) => JSON.stringify({ error: message, ...logsOf(run), calls: run.trace.length, completed: run.trace.filter((t) => t.ok).map((t) => t.fn).slice(0, MAX_COMPLETED_LISTED) });
+
+// src/codemode/sandbox.mjs
+function carryState(carried, state, limits) {
+  if (state.length <= limits.carryChars) carried.state = state;
+}
+function carryLast(carried, full, limits) {
+  carried.last = full.length <= limits.carryChars ? full : "null";
+}
 function serialize(fn) {
   let queue = Promise.resolve();
   return (args) => {
-    const run = queue.then(() => fn(args));
-    queue = run.catch(() => {
+    const next = queue.then(() => fn(args));
+    queue = next.catch(() => {
     });
-    return run;
+    return next;
   };
 }
 function createSandbox({ catalog: catalog2, shapes: shapes2, execute, record, limits, log: log2 }) {
@@ -4033,7 +4042,7 @@ function createSandbox({ catalog: catalog2, shapes: shapes2, execute, record, li
   const carried = { state: "{}", last: "null" };
   function fail(message, run) {
     const text = failureText(message, run);
-    record({ ok: false, started: run.started, trace: run.trace, returnedChars: text.length, error: message, returned: text });
+    record({ ok: false, run, text, error: message });
     return { textResultForLlm: text, resultType: "failure", error: message };
   }
   async function runCode({ code }) {
@@ -4046,15 +4055,26 @@ function createSandbox({ catalog: catalog2, shapes: shapes2, execute, record, li
     } catch (err) {
       return fail(`Syntax error: ${err.message}`, run);
     }
-    const { value, error } = await evaluate(await quickjs, js, { fns, invoke, run, carried, limits });
+    const keepState = (state) => carryState(carried, state, limits);
+    const { value, error } = await evaluate(await quickjs, { js, fns, invoke, run, carried, limits, keepState });
     if (error) return fail(error, run);
     const full = JSON.stringify(value);
     carryLast(carried, full, limits);
     const text = successText(value, full, run, limits);
-    record({ ok: true, started: run.started, trace: run.trace, returnedChars: text.length, returned: text });
+    record({ ok: true, run, text });
     return text;
   }
   return { runCode: serialize(runCode) };
+}
+
+// src/codemode/sdk.mjs
+var SDK_SPECIFIERS = ["@microsoft/copilot-sdk/extension", "@github/copilot-sdk/extension"];
+async function importSdk() {
+  try {
+    return await import(SDK_SPECIFIERS[0]);
+  } catch {
+    return import(SDK_SPECIFIERS[1]);
+  }
 }
 
 // src/codemode/search.mjs
@@ -4173,12 +4193,7 @@ function createShapeStore(file) {
 }
 
 // src/codemode/index.mjs
-var sdk;
-try {
-  sdk = await import("@microsoft/copilot-sdk/extension");
-} catch {
-  sdk = await import("@github/copilot-sdk/extension");
-}
+var sdk = await importSdk();
 var here = path3.dirname(fileURLToPath(import.meta.url));
 var config = readConfig(process.env);
 mkdirSync(config.dataDir, { recursive: true });

@@ -86,16 +86,40 @@ describe('run_code', () => {
 
     assert.deepEqual(out.truncated, { totalChars: 30002, hint: 'Return a narrower projection; the full value is in $last for the next run.' });
   });
+});
 
-  it("should record call totals and each call's size in the ledger", async () => {
+describe('run_code ledger', () => {
+  // One run that lists the two ITEMS (47 characters of tool output) and returns their owners.
+  const ledgerAfterListing = async () => {
     const ext = await loadProbe();
-
     await ext.runCode('const items = await probe.list_items({});\nreturn items.map((i) => i.owner);');
+    return ext.ledger()[0];
+  };
 
-    const [entry] = ext.ledger();
+  it('should record the number of inner calls', async () => {
+    const entry = await ledgerAfterListing();
+
+    assert.equal(entry.calls, 1);
+  });
+
+  it('should record the characters of tool output kept in the sandbox', async () => {
+    const entry = await ledgerAfterListing();
+
+    assert.equal(entry.keptChars, 47);
+  });
+
+  it('should record the characters sent back to the model', async () => {
+    const entry = await ledgerAfterListing();
+
+    assert.equal(entry.returnedChars, 34);
+  });
+
+  it('should record each inner call in the trace', async () => {
+    const entry = await ledgerAfterListing();
+
     assert.deepEqual(
-      { calls: entry.calls, keptChars: entry.keptChars, returnedChars: entry.returnedChars, trace: entry.trace.map(({ fn, chars, ok }) => ({ fn, chars, ok })) },
-      { calls: 1, keptChars: 47, returnedChars: 34, trace: [{ fn: 'probe.list_items', chars: 47, ok: true }] },
+      entry.trace.map(({ fn, chars, ok }) => ({ fn, chars, ok })),
+      [{ fn: 'probe.list_items', chars: 47, ok: true }],
     );
   });
 });
