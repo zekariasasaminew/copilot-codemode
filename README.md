@@ -30,7 +30,15 @@ When a CLI can answer in one shell command, models use it and code mode stays ou
 ## Install
 
 ```sh
-copilot plugin marketplace add zekariasasaminew/copilot-codemode
+copilot plugin marketplace add zekariasasaminew/copilot-codemode#v0.2.1
+copilot plugin install copilot-codemode@copilot-codemode
+```
+
+The `#<tag>` suffix pins the marketplace to a release tag, so installs and updates get that release rather than whatever `main` holds at the time. To move to a newer [tag](https://github.com/zekariasasaminew/copilot-codemode/tags), remove the marketplace (`--force` also uninstalls the plugin) and add it again:
+
+```sh
+copilot plugin marketplace remove copilot-codemode --force
+copilot plugin marketplace add zekariasasaminew/copilot-codemode#<tag>
 copilot plugin install copilot-codemode@copilot-codemode
 ```
 
@@ -62,13 +70,15 @@ The sandbox holds no credentials and can reach nothing except the tools Copilot 
 ```sh
 npm install
 npm run build        # bundles src/codemode/index.mjs into extensions/codemode/extension.mjs
-npm run test:unit    # builds, then unit-tests the bundle under a fake Copilot session (no CLI, no credits)
+npm run test:unit    # builds, unit-tests the bundle under a fake Copilot session, and checks pinned actions and install docs (no CLI, no credits)
 npm run homes        # isolated COPILOT_HOME folders under homes/
 npm test             # 16 end-to-end tests against the real Copilot CLI
 npm run bench        # graded benchmark, see docs/benchmarks.md
 ```
 
 The tests and benchmark need a signed-in Copilot CLI, `gh`, and [github-mcp-server](https://github.com/github/github-mcp-server) on `PATH` (or `GITHUB_MCP_SERVER` set to the binary).
+
+The committed bundles must match a fresh `npm run build`; CI checks this. Updating QuickJS or esbuild can change the bundle, so a Dependabot npm PR that does needs `npm run build` committed on its branch before it can pass.
 
 ## License
 

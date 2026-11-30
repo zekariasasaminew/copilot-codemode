@@ -22,12 +22,14 @@ Every inner call still goes through Copilot's permission rules, hooks and approv
 ### Copilot CLI
 
 ```sh
-copilot plugin marketplace add zekariasasaminew/copilot-codemode
+copilot plugin marketplace add zekariasasaminew/copilot-codemode#v0.2.1
 copilot plugin install copilot-codemode@copilot-codemode
 copilot plugin list   # copilot-codemode should be listed and enabled
 ```
 
-`copilot plugin install zekariasasaminew/copilot-codemode` also works, but Copilot is deprecating direct installs.
+The `#<tag>` suffix pins the marketplace to a release tag, so installs and updates get that release rather than whatever `main` holds. To move to a newer tag, run `copilot plugin marketplace remove copilot-codemode --force` (this also uninstalls the plugin), then rerun `copilot plugin marketplace add zekariasasaminew/copilot-codemode#<tag>` and `copilot plugin install copilot-codemode@copilot-codemode`.
+
+`copilot plugin install zekariasasaminew/copilot-codemode` also works, but it installs whatever `main` holds, with no pin, and Copilot is deprecating direct installs.
 
 ### GitHub Copilot app
 
