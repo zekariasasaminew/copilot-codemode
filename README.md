@@ -30,7 +30,15 @@ When a CLI can answer in one shell command, models use it and code mode stays ou
 ## Install
 
 ```sh
-copilot plugin marketplace add zekariasasaminew/copilot-codemode
+copilot plugin marketplace add zekariasasaminew/copilot-codemode#v0.2.1
+copilot plugin install copilot-codemode@copilot-codemode
+```
+
+`#v0.2.1` pins the marketplace to a release tag, so installs and updates get that release rather than whatever `main` holds at the time. To move to a newer [tag](https://github.com/zekariasasaminew/copilot-codemode/tags), remove the marketplace (`--force` also uninstalls the plugin) and add it again:
+
+```sh
+copilot plugin marketplace remove copilot-codemode --force
+copilot plugin marketplace add zekariasasaminew/copilot-codemode#<tag>
 copilot plugin install copilot-codemode@copilot-codemode
 ```
 
