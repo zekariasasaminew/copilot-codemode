@@ -48,7 +48,7 @@ const TOOLS = [
     description: 'Update the value of a work item. Destructive: overwrites the stored value.',
     inputSchema: {
       type: 'object',
-      properties: { id: { type: 'integer' }, value: { type: 'string' } },
+      properties: { id: { type: 'integer' }, value: { type: 'string' }, delay_ms: { type: 'integer', description: 'Wait this long before writing. Test helper.' } },
       required: ['id', 'value'],
     },
     annotations: { destructiveHint: true, readOnlyHint: false },
@@ -76,6 +76,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     return text({ ...item(id), history });
   }
   if (name === 'write_item') {
+    await new Promise((r) => setTimeout(r, Number(args.delay_ms) || 0));
     appendFileSync(LOG, `${JSON.stringify({ at: new Date().toISOString(), ...args })}\n`);
     return text({ ok: true, id: args.id });
   }

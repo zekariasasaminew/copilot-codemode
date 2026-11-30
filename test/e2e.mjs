@@ -25,6 +25,8 @@ const exact = (code) =>
 const ALLOW_ALL = ['--allow-all-tools'];
 const last = (ledger) => ledger[ledger.length - 1];
 const probeText = () => (existsSync(probeLog) ? readFileSync(probeLog, 'utf8') : '');
+// Unique per suite run, because the probe write log persists across runs.
+const QUEUED_WRITE = `queued-write-${Date.now()}`;
 
 const TESTS = [
   {
@@ -50,6 +52,21 @@ const TESTS = [
       const l = last(ledger);
       const w = l?.trace.find((t) => t.fn === 'probe.write_item');
       return [w && !w.ok && !probeText().includes('deny-test-4411') && l.returned.includes('"readOk":true'), { type: w?.type, returned: l?.returned }];
+    },
+  },
+  {
+    // Promise.all rejects on the denied call while writes are still queued: run_code must
+    // cancel them instead of sending them after it returns (#1).
+    name: 'denied-call-cancels-queued-writes',
+    flags: [...ALLOW_ALL, '--deny-tool', 'probe(echo_text)'],
+    prompt: exact(
+      `await Promise.all(Array.from({ length: 30 }, (_, i) => (i === 2 ? probe.echo_text({ text: 'denied' }) : probe.write_item({ id: 100 + i, value: '${QUEUED_WRITE}', delay_ms: 300 }))));\nreturn 'all written';`,
+    ),
+    check: ({ ledger }) => {
+      const l = last(ledger);
+      const sent = l?.trace.filter((t) => t.fn === 'probe.write_item' && t.type !== 'cancelled').length;
+      const written = probeText().split('\n').filter((line) => line.includes(QUEUED_WRITE)).length;
+      return [l && !l.ok && /denied/.test(l.error) && sent < 29 && written <= sent, { error: l?.error?.slice(0, 160), sent, written }];
     },
   },
   {
