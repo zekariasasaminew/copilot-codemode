@@ -4,7 +4,6 @@
 import { innerCallId } from '../inner-call-id.mjs';
 import { CALL_STATUS } from './call-status.mjs';
 import { namespacesOf, qualifiedName } from './catalog.mjs';
-import { shapeMethod } from './shapes.mjs';
 import { oneLine } from './text.mjs';
 import { normalizeResult } from './tool-result.mjs';
 
@@ -109,7 +108,7 @@ export function createInvoker({ fns, trace, execute, shapes, limits, log, signal
       if (!r.ok) throw new Error(`${t.fn} ${r.type ?? 'failed'}: ${oneLine(r.error || r.text, ERROR_EXCERPT_CHARS)}`);
       t.ok = true;
       const value = parseJson(r.text);
-      shapes.learn(t.fn, shapeMethod(entry.schema, args), value);
+      shapes.learn(entry, args, value);
       return value;
     } finally {
       t.ms = Date.now() - t0;

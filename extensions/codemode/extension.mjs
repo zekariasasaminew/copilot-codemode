@@ -3680,7 +3680,7 @@ var init_module_ES6BEMUI = __esm({
 
 // src/codemode/index.mjs
 import * as nodeModule2 from "node:module";
-import { mkdirSync, readFileSync as readFileSync3 } from "node:fs";
+import { mkdirSync, readFileSync as readFileSync4 } from "node:fs";
 import path3 from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -3871,7 +3871,7 @@ function readConfig(env) {
 }
 
 // src/codemode/ledger.mjs
-import { appendFileSync, renameSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, statSync } from "node:fs";
 
 // src/codemode/call-status.mjs
 var CALL_STATUS = Object.freeze({ queued: "queued", sent: "sent", cancelled: "cancelled", timeout: "timeout", error: "error" });
@@ -3882,6 +3882,7 @@ var isFailed = (t) => !t.ok && !isCancelled(t) && !isPending(t);
 var sentCalls = (trace) => trace.filter((t) => !isCancelled(t));
 
 // src/codemode/ledger.mjs
+var runOutput = ({ text, error }, returnedChars) => returnedChars > 0 ? { error, returned: text.slice(0, returnedChars) } : {};
 function rotateIfFull({ ledger, ledgerRotated }, maxBytes, log2) {
   try {
     if (statSync(ledger).size > maxBytes) renameSync(ledger, ledgerRotated);
@@ -3890,7 +3891,6 @@ function rotateIfFull({ ledger, ledgerRotated }, maxBytes, log2) {
   }
 }
 function createLedger({ files, policy, currentSessionId, log: log2 }) {
-  const keepsReturned = policy.returnedChars > 0;
   return function record({ ok, run, text, error }) {
     const keptChars = run.trace.reduce((n, t) => n + t.chars, 0);
     const line = {
@@ -3902,7 +3902,7 @@ function createLedger({ files, policy, currentSessionId, log: log2 }) {
       calls: sentCalls(run.trace).length,
       keptChars,
       returnedChars: text.length,
-      ...keepsReturned && { error, returned: text.slice(0, policy.returnedChars) },
+      ...runOutput({ text, error }, policy.returnedChars),
       trace: run.trace
     };
     rotateIfFull(files, policy.maxBytes, log2);
@@ -3956,88 +3956,6 @@ function smartUnwrap(val) {
 // src/inner-call-id.mjs
 var SEPARATOR = "/";
 var innerCallId = (callId, n) => `${callId}${SEPARATOR}${n}`;
-
-// src/codemode/shapes.mjs
-import { existsSync, readFileSync, renameSync as renameSync2, writeFileSync } from "node:fs";
-var MAX_SHAPE_KEYS = 24;
-var MAX_SHAPE_DEPTH = 2;
-var MAX_KEY_CHARS = 40;
-var MAX_METHODS_PER_FUNCTION = 20;
-var FUNCTION_KEY = /^[\w$]+\.[\w$]+$/;
-var METHOD_NAME = /^[\w.:/-]{1,40}$/;
-var SHAPE_TEXT = /^[\w$ {}[\]();:|,<>…]*$/;
-var PROSE = /[\w$] +[\w$]/;
-var isShapeKey = (k) => k.length <= MAX_KEY_CHARS && isSafeKey(k);
-var isShapeText = (text) => typeof text === "string" && SHAPE_TEXT.test(text) && !PROSE.test(text) && text.split(/[^\w$]+/).every((word) => word.length <= MAX_KEY_CHARS);
-var functionOfKey = (key) => key.split("#")[0];
-var methodOfKey = (key) => key.split("#")[1];
-var isStoredKey = (key) => {
-  const [fn, method, ...rest] = key.split("#");
-  return !rest.length && FUNCTION_KEY.test(fn) && (method === void 0 || METHOD_NAME.test(method));
-};
-var methodKeysOf = (shapes2, fnKey) => Object.keys(shapes2).filter((k) => functionOfKey(k) === fnKey && methodOfKey(k) !== void 0);
-var fits = (shapes2, key) => key in shapes2 || methodOfKey(key) === void 0 || methodKeysOf(shapes2, functionOfKey(key)).length < MAX_METHODS_PER_FUNCTION;
-function shapeOf(v, depth = 0) {
-  if (v === null) return "null";
-  if (Array.isArray(v)) return v.length ? arrayType(shapeOf(v[0], depth)) : "unknown[]";
-  if (typeof v === "object") return objectShape(v, depth);
-  return typeof v;
-}
-function objectShape(v, depth) {
-  if (depth >= MAX_SHAPE_DEPTH) return "object";
-  const keys = Object.keys(v);
-  if (!keys.every(isShapeKey)) return `Record<string, ${keys.length ? shapeOf(v[keys[0]], depth + 1) : "unknown"}>`;
-  const parts = keys.slice(0, MAX_SHAPE_KEYS).map((k) => `${k}: ${shapeOf(v[k], depth + 1)}`);
-  return `{ ${parts.join("; ")}${keys.length > MAX_SHAPE_KEYS ? "; \u2026" : ""} }`;
-}
-function shapeMethod(schema, args) {
-  const method = args?.method;
-  const listed = schema?.properties?.method?.enum;
-  return typeof method === "string" && Array.isArray(listed) && listed.includes(method) && METHOD_NAME.test(method) ? method : void 0;
-}
-function keepValid(stored) {
-  const kept = {};
-  for (const [key, shape] of Object.entries(stored ?? {})) {
-    if (isStoredKey(key) && isShapeText(shape) && fits(kept, key)) kept[key] = shape;
-  }
-  return kept;
-}
-function loadShapes(file, log2) {
-  if (!existsSync(file)) return {};
-  try {
-    return keepValid(JSON.parse(readFileSync(file, "utf8")));
-  } catch (err) {
-    log2("shapes unreadable, starting empty", err.message);
-    return {};
-  }
-}
-function saveShapes(file, shapes2, log2) {
-  const temp = `${file}.${process.pid}.tmp`;
-  try {
-    writeFileSync(temp, JSON.stringify(shapes2, null, 1));
-    renameSync2(temp, file);
-  } catch (err) {
-    log2("shapes not saved", err.message);
-  }
-}
-function createShapeStore({ file, log: log2 }) {
-  const shapes2 = loadShapes(file, log2);
-  function learn(fnKey, method, value) {
-    if (value === void 0 || typeof value === "string") return;
-    const key = method === void 0 ? fnKey : `${fnKey}#${method}`;
-    const shape = shapeOf(value);
-    if (shapes2[key] === shape || !fits(shapes2, key)) return;
-    shapes2[key] = shape;
-    saveShapes(file, shapes2, log2);
-  }
-  function of(fnKey) {
-    return {
-      returns: shapes2[fnKey],
-      byMethod: methodKeysOf(shapes2, fnKey).map((k) => ({ method: methodOfKey(k), shape: shapes2[k] }))
-    };
-  }
-  return { learn, of };
-}
 
 // src/codemode/text.mjs
 var oneLine = (s, max) => {
@@ -4154,7 +4072,7 @@ function createInvoker({ fns, trace, execute, shapes: shapes2, limits, log: log2
       if (!r.ok) throw new Error(`${t.fn} ${r.type ?? "failed"}: ${oneLine(r.error || r.text, ERROR_EXCERPT_CHARS)}`);
       t.ok = true;
       const value = parseJson(r.text);
-      shapes2.learn(t.fn, shapeMethod(entry.schema, args), value);
+      shapes2.learn(entry, args, value);
       return value;
     } finally {
       t.ms = Date.now() - t0;
@@ -4549,7 +4467,91 @@ function searchFunctions(catalogFns, shapes2, { query = "", limit = DEFAULT_LIMI
 // No match for "${query}". Try other words.`;
   return `${header}
 
-${matches.map(({ f }) => declaration(f, shapes2.of(qualifiedName(f)))).join("\n\n")}`;
+${matches.map(({ f }) => declaration(f, shapes2.of(f))).join("\n\n")}`;
+}
+
+// src/codemode/shapes.mjs
+import { existsSync as existsSync2, readFileSync as readFileSync3, renameSync as renameSync2, writeFileSync } from "node:fs";
+var MAX_SHAPE_KEYS = 24;
+var MAX_SHAPE_DEPTH = 2;
+var MAX_KEY_CHARS = 40;
+var MAX_METHODS_PER_FUNCTION = 20;
+var FUNCTION_KEY = /^[\w$]+\.[\w$]+$/;
+var METHOD_NAME = /^[\w.:/-]{1,40}$/;
+var SHAPE_TEXT = /^[\w$ {}[\]();:|,<>…]*$/;
+var PROSE = /[\w$] +[\w$]/;
+var isShapeKey = (k) => k.length <= MAX_KEY_CHARS && isSafeKey(k);
+var isShapeText = (text) => typeof text === "string" && SHAPE_TEXT.test(text) && !PROSE.test(text) && text.split(/[^\w$]+/).every((word) => word.length <= MAX_KEY_CHARS);
+var functionOfKey = (key) => key.split("#")[0];
+var methodOfKey = (key) => key.split("#")[1];
+var isStoredKey = (key) => {
+  const [fn, method, ...rest] = key.split("#");
+  return !rest.length && FUNCTION_KEY.test(fn) && (method === void 0 || METHOD_NAME.test(method));
+};
+var methodKeysOf = (shapes2, fnKey) => Object.keys(shapes2).filter((k) => functionOfKey(k) === fnKey && methodOfKey(k) !== void 0);
+function shapeOf(v, depth = 0) {
+  if (v === null) return "null";
+  if (Array.isArray(v)) return v.length ? arrayType(shapeOf(v[0], depth)) : "unknown[]";
+  if (typeof v === "object") return objectShape(v, depth);
+  return typeof v;
+}
+function objectShape(v, depth) {
+  if (depth >= MAX_SHAPE_DEPTH) return "object";
+  const keys = Object.keys(v);
+  if (!keys.every(isShapeKey)) return `Record<string, ${shapeOf(v[keys[0]], depth + 1)}>`;
+  const parts = keys.slice(0, MAX_SHAPE_KEYS).map((k) => `${k}: ${shapeOf(v[k], depth + 1)}`);
+  return `{ ${parts.join("; ")}${keys.length > MAX_SHAPE_KEYS ? "; \u2026" : ""} }`;
+}
+function shapeMethod(schema, method) {
+  const listed = schema?.properties?.method?.enum;
+  return typeof method === "string" && Array.isArray(listed) && listed.includes(method) && METHOD_NAME.test(method) ? method : void 0;
+}
+function keepValid(stored) {
+  const kept = {};
+  for (const [key, shape] of Object.entries(stored ?? {})) {
+    const fits = methodOfKey(key) === void 0 || methodKeysOf(kept, functionOfKey(key)).length < MAX_METHODS_PER_FUNCTION;
+    if (isStoredKey(key) && isShapeText(shape) && fits) kept[key] = shape;
+  }
+  return kept;
+}
+function loadShapes(file, log2) {
+  if (!existsSync2(file)) return {};
+  try {
+    return keepValid(JSON.parse(readFileSync3(file, "utf8")));
+  } catch (err) {
+    log2("shapes unreadable, starting empty", err.message);
+    return {};
+  }
+}
+function saveShapes(file, shapes2, log2) {
+  const temp = `${file}.${process.pid}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify(shapes2, null, 1));
+    renameSync2(temp, file);
+  } catch (err) {
+    log2("shapes not saved", err.message);
+  }
+}
+function createShapeStore({ file, log: log2 }) {
+  const shapes2 = loadShapes(file, log2);
+  const listedMethodKeys = (f) => methodKeysOf(shapes2, qualifiedName(f)).filter((k) => shapeMethod(f.schema, methodOfKey(k)) !== void 0);
+  function learn(f, args, value) {
+    if (value === void 0 || typeof value === "string") return;
+    const method = shapeMethod(f.schema, args?.method);
+    const key = method === void 0 ? qualifiedName(f) : `${qualifiedName(f)}#${method}`;
+    const shape = shapeOf(value);
+    if (shapes2[key] === shape) return;
+    if (!(key in shapes2) && method !== void 0 && listedMethodKeys(f).length >= MAX_METHODS_PER_FUNCTION) return;
+    shapes2[key] = shape;
+    saveShapes(file, shapes2, log2);
+  }
+  function of(f) {
+    return {
+      returns: shapes2[qualifiedName(f)],
+      byMethod: listedMethodKeys(f).map((k) => ({ method: methodOfKey(k), shape: shapes2[k] }))
+    };
+  }
+  return { learn, of };
 }
 
 // src/codemode/index.mjs
@@ -4589,7 +4591,7 @@ async function searchFor(args, invocation) {
       throw new Error(`Unknown agent scope: ${scope.kind}`);
   }
 }
-var manifest = JSON.parse(readFileSync3(path3.join(here, "extension.json"), "utf8"));
+var manifest = JSON.parse(readFileSync4(path3.join(here, "extension.json"), "utf8"));
 var handlers = {
   run_code: (args, invocation) => sandbox.runCode(args ?? {}, invocation),
   search_functions: searchFor

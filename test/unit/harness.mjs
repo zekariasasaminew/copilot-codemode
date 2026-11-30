@@ -29,6 +29,9 @@ export function tempDataDir() {
   return dir;
 }
 
+// The data files of an extension loaded with dataDir.
+export const dataFiles = (dataDir) => readConfig({ CODEMODE_DATA_DIR: dataDir }).files;
+
 export const success = (value) => ({ resultType: 'success', textResultForLlm: typeof value === 'string' ? value : JSON.stringify(value) });
 export const denied = (reason) => ({ resultType: 'denied', textResultForLlm: reason, error: reason });
 
@@ -125,9 +128,10 @@ export async function loadExtension({ tools = [], env = {}, metadataDelayMs = 0,
   // Each call gets the id call-<n>; `signal` and `agentId` are passed in the invocation.
   const call = (name, { args, signal, agentId }) =>
     handlers.get(name)(args, { sessionId: host.session.sessionId, toolCallId: `call-${++toolCalls}`, toolName: name, arguments: args, signal, agentId });
-  const files = readConfig({ CODEMODE_DATA_DIR: loaded.dataDir }).files;
+  const files = dataFiles(loaded.dataDir);
   return {
     dataDir: loaded.dataDir,
+    files,
     calls: host.calls,
     callsStartedAfter: (time) => host.calls.filter((c) => c.startedAt > time),
     emit: host.emit,

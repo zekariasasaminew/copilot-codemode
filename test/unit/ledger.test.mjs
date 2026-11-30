@@ -4,8 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { readConfig } from '../../src/codemode/config.mjs';
-import { loadExtension, success, tempDataDir, tool } from './harness.mjs';
+import { dataFiles, loadExtension, success, tempDataDir, tool } from './harness.mjs';
 
 const SECRET = 'sk_live_9f2c';
 const getSecret = tool({ server: 'vault', name: 'get_secret', run: () => success({ value: SECRET }) });
@@ -20,7 +19,7 @@ describe('ledger contents', () => {
 
     await ext.runCode(READ_SECRET);
 
-    assert.doesNotMatch(readFileSync(readConfig({ CODEMODE_DATA_DIR: ext.dataDir }).files.ledger, 'utf8'), /sk_live/);
+    assert.doesNotMatch(readFileSync(ext.files.ledger, 'utf8'), /sk_live/);
   });
 
   it('should leave out the error a failed run returned', async () => {
@@ -28,7 +27,7 @@ describe('ledger contents', () => {
 
     await ext.runCode("const s = await vault.get_secret({ name: 'stripe' });\nthrow new Error(s.value);");
 
-    assert.doesNotMatch(readFileSync(readConfig({ CODEMODE_DATA_DIR: ext.dataDir }).files.ledger, 'utf8'), /sk_live/);
+    assert.doesNotMatch(readFileSync(ext.files.ledger, 'utf8'), /sk_live/);
   });
 
   it('should keep what the run returned when CODEMODE_LEDGER_FULL is 1', async () => {
@@ -43,7 +42,7 @@ describe('ledger contents', () => {
 describe('ledger size', () => {
   it('should move a ledger over 5 MB to ledger.1.jsonl before appending', async () => {
     const dataDir = tempDataDir();
-    const files = readConfig({ CODEMODE_DATA_DIR: dataDir }).files;
+    const files = dataFiles(dataDir);
     writeFileSync(files.ledger, FULL_LEDGER);
     const ext = await loadExtension({ tools: [getSecret], dataDir });
 
@@ -57,7 +56,7 @@ describe('ledger size', () => {
 
   it('should count the runs in ledger.1.jsonl in the savings summary', async () => {
     const dataDir = tempDataDir();
-    const files = readConfig({ CODEMODE_DATA_DIR: dataDir }).files;
+    const files = dataFiles(dataDir);
     writeFileSync(files.ledgerRotated, FULL_LEDGER);
     writeFileSync(files.ledger, `${JSON.stringify({ at: '2026-11-02T00:00:00.000Z', session: 'new', ok: true, calls: 2, keptChars: 20, returnedChars: 5 })}\n`);
 

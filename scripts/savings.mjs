@@ -3,6 +3,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { readConfig } from '../src/codemode/config.mjs';
+import { readLedgerRuns } from '../src/codemode/ledger.mjs';
 
 const arg = (name) => {
   const i = process.argv.indexOf(name);
@@ -10,18 +11,13 @@ const arg = (name) => {
 };
 const { dataDir: dir, files } = readConfig({ ...process.env, CODEMODE_DATA_DIR: arg('--dir') || process.env.CODEMODE_DATA_DIR });
 const since = arg('--since');
-// The older runs first: the extension moves a full ledger to ledgerRotated.
-const ledgers = [files.ledgerRotated, files.ledger].filter(existsSync);
-if (!ledgers.length) {
-  console.log(`No ledger at ${files.ledger} yet. Run something with run_code first.`);
+const allRuns = readLedgerRuns(files);
+if (!allRuns.length) {
+  console.log(`No runs in ${files.ledger} yet. Run something with run_code first.`);
   process.exit(0);
 }
 
-const runs = ledgers
-  .flatMap((file) => readFileSync(file, 'utf8').split(/\r?\n/))
-  .filter(Boolean)
-  .map((l) => JSON.parse(l))
-  .filter((r) => !since || r.at >= since);
+const runs = allRuns.filter((r) => !since || r.at >= since);
 const sum = (k) => runs.reduce((n, r) => n + (r[k] ?? 0), 0);
 const kept = sum('keptChars');
 const returned = sum('returnedChars');

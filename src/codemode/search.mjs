@@ -94,5 +94,5 @@ export function searchFunctions(catalogFns, shapes, { query = '', limit = DEFAUL
     .sort((a, b) => b.score - a.score)
     .slice(0, Math.min(Math.max(Number(limit) || DEFAULT_LIMIT, 1), MAX_LIMIT));
   if (!matches.length) return `${header}\n// No match for "${query}". Try other words.`;
-  return `${header}\n\n${matches.map(({ f }) => declaration(f, shapes.of(qualifiedName(f)))).join('\n\n')}`;
+  return `${header}\n\n${matches.map(({ f }) => declaration(f, shapes.of(f))).join('\n\n')}`;
 }

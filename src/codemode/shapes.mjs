@@ -1,9 +1,10 @@
 // Return shapes learned from earlier results, kept in one JSON file across sessions and shown
-// to the model by search_functions. Tool output must not reach a later session through them,
-// so a shape keeps only short identifier keys: an object keyed by anything else (labels,
-// paths, user names) is described as a Record. A function's shape is stored under `ns.fn`, or
-// under `ns.fn#<method>` when its schema lists that `method` value in an enum.
+// to the model by search_functions. A shape keeps only identifier keys of up to 40
+// characters: an object with any other key (a label with a space, a path, an e-mail address)
+// is described as a Record, so that text is not stored. A function's shape is stored under
+// `ns.fn`, or under `ns.fn#<method>` when its schema lists that `method` value in an enum.
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { qualifiedName } from './catalog.mjs';
 import { arrayType, isSafeKey } from './syntax.mjs';
 
 const MAX_SHAPE_KEYS = 24;
@@ -33,9 +34,6 @@ const isStoredKey = (key) => {
 
 const methodKeysOf = (shapes, fnKey) => Object.keys(shapes).filter((k) => functionOfKey(k) === fnKey && methodOfKey(k) !== undefined);
 
-// A new method key fits while its function has fewer than MAX_METHODS_PER_FUNCTION of them.
-const fits = (shapes, key) => key in shapes || methodOfKey(key) === undefined || methodKeysOf(shapes, functionOfKey(key)).length < MAX_METHODS_PER_FUNCTION;
-
 export function shapeOf(v, depth = 0) {
   if (v === null) return 'null';
   if (Array.isArray(v)) return v.length ? arrayType(shapeOf(v[0], depth)) : 'unknown[]';
@@ -46,24 +44,25 @@ export function shapeOf(v, depth = 0) {
 function objectShape(v, depth) {
   if (depth >= MAX_SHAPE_DEPTH) return 'object';
   const keys = Object.keys(v);
-  if (!keys.every(isShapeKey)) return `Record<string, ${keys.length ? shapeOf(v[keys[0]], depth + 1) : 'unknown'}>`;
+  if (!keys.every(isShapeKey)) return `Record<string, ${shapeOf(v[keys[0]], depth + 1)}>`;
   const parts = keys.slice(0, MAX_SHAPE_KEYS).map((k) => `${k}: ${shapeOf(v[k], depth + 1)}`);
   return `{ ${parts.join('; ')}${keys.length > MAX_SHAPE_KEYS ? '; …' : ''} }`;
 }
 
 // The `method` argument a shape is keyed by: only a value the tool's schema lists in an enum.
-export function shapeMethod(schema, args) {
-  const method = args?.method;
+function shapeMethod(schema, method) {
   const listed = schema?.properties?.method?.enum;
   return typeof method === 'string' && Array.isArray(listed) && listed.includes(method) && METHOD_NAME.test(method) ? method : undefined;
 }
 
-// The stored entries that pass today's rules, so entries written by older versions are
-// cleaned up too.
+// The stored entries that pass the rules that need no schema, at most
+// MAX_METHODS_PER_FUNCTION method keys per function. Method keys are checked against the
+// tool's schema when learned and when shown.
 function keepValid(stored) {
   const kept = {};
   for (const [key, shape] of Object.entries(stored ?? {})) {
-    if (isStoredKey(key) && isShapeText(shape) && fits(kept, key)) kept[key] = shape;
+    const fits = methodOfKey(key) === undefined || methodKeysOf(kept, functionOfKey(key)).length < MAX_METHODS_PER_FUNCTION;
+    if (isStoredKey(key) && isShapeText(shape) && fits) kept[key] = shape;
   }
   return kept;
 }
@@ -90,23 +89,26 @@ function saveShapes(file, shapes, log) {
   }
 }
 
+// `learn` and `of` take a catalog function, whose schema decides which method keys count.
 export function createShapeStore({ file, log }) {
   const shapes = loadShapes(file, log);
+  const listedMethodKeys = (f) => methodKeysOf(shapes, qualifiedName(f)).filter((k) => shapeMethod(f.schema, methodOfKey(k)) !== undefined);
 
-  // `method` is the value from shapeMethod(), or undefined.
-  function learn(fnKey, method, value) {
+  function learn(f, args, value) {
     if (value === undefined || typeof value === 'string') return;
-    const key = method === undefined ? fnKey : `${fnKey}#${method}`;
+    const method = shapeMethod(f.schema, args?.method);
+    const key = method === undefined ? qualifiedName(f) : `${qualifiedName(f)}#${method}`;
     const shape = shapeOf(value);
-    if (shapes[key] === shape || !fits(shapes, key)) return;
+    if (shapes[key] === shape) return;
+    if (!(key in shapes) && method !== undefined && listedMethodKeys(f).length >= MAX_METHODS_PER_FUNCTION) return;
     shapes[key] = shape;
     saveShapes(file, shapes, log);
   }
 
-  function of(fnKey) {
+  function of(f) {
     return {
-      returns: shapes[fnKey],
-      byMethod: methodKeysOf(shapes, fnKey).map((k) => ({ method: methodOfKey(k), shape: shapes[k] })),
+      returns: shapes[qualifiedName(f)],
+      byMethod: listedMethodKeys(f).map((k) => ({ method: methodOfKey(k), shape: shapes[k] })),
     };
   }
 
