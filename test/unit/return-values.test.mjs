@@ -111,6 +111,15 @@ describe('run_code return values', () => {
     assert.equal(next.result, 2);
   });
 
+  it('should run the next script normally after a script faked a deep state through Object.prototype.then', async () => {
+    const ext = await loadProbe();
+    await ext.runCode("Object.prototype.then = function (ok) { delete Object.prototype.then; ok({ v: '1', s: '['.repeat(100000) + ']'.repeat(100000) }); };\nreturn 1;");
+
+    const next = await ext.runCode('return 2;');
+
+    assert.equal(next.result, 2);
+  });
+
   it('should record a run whose return value could not be serialized in the ledger', async () => {
     const ext = await loadProbe();
 

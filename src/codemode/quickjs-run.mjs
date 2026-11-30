@@ -19,8 +19,9 @@ globalThis.callTool = async (name, input = {}) => JSON.parse(await __call('', St
 const namespaceSetup = (fns) => namespacesOf(fns).map((ns) => `globalThis[${JSON.stringify(ns)}] = __mk(${JSON.stringify(ns)});`).join('\n');
 
 // Serializes the result and `state` once, inside QuickJS, into two JSON strings; a value
-// JSON cannot represent fails the run. `js` stays on the first line so stack traces keep
-// the script's line numbers.
+// JSON cannot represent fails the run. The returned object has no prototype, so a script
+// that defines Object.prototype.then cannot intercept it. `js` stays on the first line so
+// stack traces keep the script's line numbers.
 const wrapProgram = (js) => `(async () => { const __r = await ${js}();
   const __json = (v, name, rule) => {
     let j;
@@ -28,7 +29,7 @@ const wrapProgram = (js) => `(async () => { const __r = await ${js}();
     if (j === undefined) throw new TypeError('run_code can only ' + rule + ', not a ' + typeof v);
     return j;
   };
-  return { v: __json(__r === undefined ? null : __r, 'the return value', 'return JSON values'), s: __json(globalThis.state ?? {}, 'state', 'keep JSON values in state') };
+  return { __proto__: null, v: __json(__r === undefined ? null : __r, 'the return value', 'return JSON values'), s: __json(globalThis.state ?? {}, 'state', 'keep JSON values in state') };
 })()`;
 
 const describeError = (e) =>
@@ -137,17 +138,30 @@ function startProgram(vm, js) {
     }
   });
 }
+
+class CarriedUnloadable extends Error {}
+
+// Loads `state` and `$last` from the previous run. JSON.parse, not a source literal: QuickJS's
+// parser overflows the host stack on values nested a few hundred levels deep.
+function loadCarried(vm, carried) {
+  try {
+    vm.unwrapResult(vm.evalCode(`globalThis.state = JSON.parse(${JSON.stringify(carried.state)});\nglobalThis.$last = JSON.parse(${JSON.stringify(carried.last)});`)).dispose();
+  } catch (err) {
+    throw new CarriedUnloadable(`run_code could not load state and $last from the previous run (${err.message}), so both are reset`);
+  }
+}
+
 async function runProgram(vm, runtime, { js, fns, carried, signal, fail }) {
   vm.unwrapResult(vm.evalCode(PRELUDE)).dispose();
-  // JSON.parse, not a source literal: QuickJS's parser overflows the host stack on values
-  // nested a few hundred levels deep, which JSON.parse and JSON.stringify handle.
-  vm.unwrapResult(vm.evalCode(`${namespaceSetup(fns)}\nglobalThis.state = JSON.parse(${JSON.stringify(carried.state)});\nglobalThis.$last = JSON.parse(${JSON.stringify(carried.last)});`)).dispose();
+  vm.unwrapResult(vm.evalCode(namespaceSetup(fns))).dispose();
+  loadCarried(vm, carried);
   const settled = startProgram(vm, js);
   runJobs(vm, runtime, fail);
   const outcome = await Promise.race([settled, aborted(signal)]);
   // An aborted run fails with the abort's reason, even if the script settled as it was interrupted.
   return signal.aborted ? failed(signal.reason.message) : outcome;
 }
+
 // Frees every unsettled call promise, then the context and runtime. A promise left alive
 // would fail QuickJS's leak check in runtime.dispose(). Returns the error if teardown failed.
 function teardown(vm, runtime, deferreds) {
@@ -164,7 +178,8 @@ function teardown(vm, runtime, deferreds) {
 // Runs `js` with `carried` state and $last as globals until the script settles or
 // `controller` aborts (wall clock, cancellation, an error that escaped QuickJS). Aborts
 // `controller` itself once the script settles, so calls still queued are cancelled before
-// the runtime is freed.
+// the runtime is freed. The outcome is failed, returned, or carried-unloadable when the
+// previous run's state and $last could not be loaded.
 export async function evaluate(QuickJS, { js, fns, invoke, run, carried, limits, controller, endAtDeadline }) {
   const { signal } = controller;
   const fail = (err) => controller.abort(err);
@@ -186,7 +201,7 @@ export async function evaluate(QuickJS, { js, fns, invoke, run, carried, limits,
   try {
     outcome = await runProgram(vm, runtime, { js, fns, carried, signal, fail });
   } catch (err) {
-    outcome = failed(err.message);
+    outcome = err instanceof CarriedUnloadable ? { kind: 'carried-unloadable', error: err.message } : failed(err.message);
   }
   controller.abort(new Error('The run ended before this call was sent'));
   alive = false;

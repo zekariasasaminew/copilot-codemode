@@ -90,6 +90,10 @@ export function createSandbox({ catalog, shapes, execute, record, limits, log })
         return fail(outcome.error, run);
       case 'returned':
         return succeed(outcome, run);
+      case 'carried-unloadable':
+        carried.state = '{}';
+        carried.last = 'null';
+        return fail(outcome.error, run);
       default:
         throw new Error(`Unknown run outcome: ${outcome.kind}`);
     }

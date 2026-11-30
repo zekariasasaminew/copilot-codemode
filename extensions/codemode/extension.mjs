@@ -3968,7 +3968,7 @@ var wrapProgram = (js) => `(async () => { const __r = await ${js}();
     if (j === undefined) throw new TypeError('run_code can only ' + rule + ', not a ' + typeof v);
     return j;
   };
-  return { v: __json(__r === undefined ? null : __r, 'the return value', 'return JSON values'), s: __json(globalThis.state ?? {}, 'state', 'keep JSON values in state') };
+  return { __proto__: null, v: __json(__r === undefined ? null : __r, 'the return value', 'return JSON values'), s: __json(globalThis.state ?? {}, 'state', 'keep JSON values in state') };
 })()`;
 var describeError = (e) => typeof e === "object" && e ? `${e.name ?? "Error"}: ${e.message}${e.stack ? `
 ${String(e.stack).split("\n").slice(0, 4).join("\n")}` : ""}` : String(e) || "The script threw an empty value";
@@ -4052,11 +4052,20 @@ function startProgram(vm, js) {
     }
   });
 }
+var CarriedUnloadable = class extends Error {
+};
+function loadCarried(vm, carried) {
+  try {
+    vm.unwrapResult(vm.evalCode(`globalThis.state = JSON.parse(${JSON.stringify(carried.state)});
+globalThis.$last = JSON.parse(${JSON.stringify(carried.last)});`)).dispose();
+  } catch (err) {
+    throw new CarriedUnloadable(`run_code could not load state and $last from the previous run (${err.message}), so both are reset`);
+  }
+}
 async function runProgram(vm, runtime, { js, fns, carried, signal, fail }) {
   vm.unwrapResult(vm.evalCode(PRELUDE)).dispose();
-  vm.unwrapResult(vm.evalCode(`${namespaceSetup(fns)}
-globalThis.state = JSON.parse(${JSON.stringify(carried.state)});
-globalThis.$last = JSON.parse(${JSON.stringify(carried.last)});`)).dispose();
+  vm.unwrapResult(vm.evalCode(namespaceSetup(fns))).dispose();
+  loadCarried(vm, carried);
   const settled = startProgram(vm, js);
   runJobs(vm, runtime, fail);
   const outcome = await Promise.race([settled, aborted(signal)]);
@@ -4091,7 +4100,7 @@ async function evaluate(QuickJS, { js, fns, invoke, run, carried, limits, contro
   try {
     outcome = await runProgram(vm, runtime, { js, fns, carried, signal, fail });
   } catch (err) {
-    outcome = failed(err.message);
+    outcome = err instanceof CarriedUnloadable ? { kind: "carried-unloadable", error: err.message } : failed(err.message);
   }
   controller.abort(new Error("The run ended before this call was sent"));
   alive = false;
@@ -4195,6 +4204,10 @@ function createSandbox({ catalog: catalog2, shapes: shapes2, execute, record, li
         return fail(outcome.error, run);
       case "returned":
         return succeed(outcome, run);
+      case "carried-unloadable":
+        carried.state = "{}";
+        carried.last = "null";
+        return fail(outcome.error, run);
       default:
         throw new Error(`Unknown run outcome: ${outcome.kind}`);
     }
