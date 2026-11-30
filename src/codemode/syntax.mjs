@@ -11,6 +11,8 @@ export const ident = (s) => {
   return RESERVED.has(id) ? `${id}_` : id;
 };
 
-export const propertyKey = (k) => (SAFE_KEY.test(k) ? k : JSON.stringify(k));
+export const isSafeKey = (k) => SAFE_KEY.test(k);
+
+export const propertyKey = (k) => (isSafeKey(k) ? k : JSON.stringify(k));
 
 export const arrayType = (inner) => (/[|&]/.test(inner) ? `(${inner})[]` : `${inner}[]`);

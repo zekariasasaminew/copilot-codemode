@@ -108,7 +108,7 @@ export function createInvoker({ fns, trace, execute, shapes, limits, log, signal
       if (!r.ok) throw new Error(`${t.fn} ${r.type ?? 'failed'}: ${oneLine(r.error || r.text, ERROR_EXCERPT_CHARS)}`);
       t.ok = true;
       const value = parseJson(r.text);
-      shapes.learn(t.fn, args, value);
+      shapes.learn(entry, args, value);
       return value;
     } finally {
       t.ms = Date.now() - t0;

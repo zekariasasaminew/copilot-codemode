@@ -11,7 +11,7 @@ import { readConfig } from '../../src/codemode/config.mjs';
 import { serialize } from '../../src/codemode/serial.mjs';
 import { SDK_SPECIFIERS } from '../../src/codemode/sdk.mjs';
 import { sleep } from '../../src/codemode/timing.mjs';
-import { queueSession } from './fake-sdk.mjs';
+import { clearSessions, queueSession } from './fake-sdk.mjs';
 
 const FAKE_SDK = new URL('./fake-sdk.mjs', import.meta.url).href;
 registerHooks({
@@ -23,11 +23,14 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 const tempDirs = [];
 process.on('exit', () => tempDirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
 
-function tempDataDir() {
+export function tempDataDir() {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'codemode-unit-'));
   tempDirs.push(dir);
   return dir;
 }
+
+// The data files of an extension loaded with dataDir.
+export const dataFiles = (dataDir) => readConfig({ CODEMODE_DATA_DIR: dataDir }).files;
 
 export const success = (value) => ({ resultType: 'success', textResultForLlm: typeof value === 'string' ? value : JSON.stringify(value) });
 export const denied = (reason) => ({ resultType: 'denied', textResultForLlm: reason, error: reason });
@@ -99,30 +102,34 @@ const oneAtATime = serialize((load) => load());
 
 // Imports a fresh copy of one shipped bundle under a fake session. `env` sets CODEMODE_*
 // variables for this load.
-async function loadBundle(outfile, { tools, env, metadataDelayMs, history = [] }) {
+async function loadBundle(outfile, { tools, env, metadataDelayMs, history = [], dataDir = tempDataDir() }) {
   const load = ++loads;
-  const dataDir = tempDataDir();
   const host = createFakeSession({ tools, sessionId: `unit-session-${load}`, metadataDelayMs, history });
   let joined;
-  await oneAtATime(() => {
+  await oneAtATime(async () => {
     queueSession((config) => {
       joined = config;
       return host.session;
     });
-    return withEnv(() => import(`${pathToFileURL(path.join(ROOT, outfile)).href}?load=${load}`), { vars: { ...env, CODEMODE_DATA_DIR: dataDir } });
+    try {
+      await withEnv(() => import(`${pathToFileURL(path.join(ROOT, outfile)).href}?load=${load}`), { vars: { ...env, CODEMODE_DATA_DIR: dataDir } });
+    } finally {
+      clearSessions();
+    }
   });
   return { host, joined, dataDir };
 }
 
-export async function loadExtension({ tools = [], env = {}, metadataDelayMs = 0, history = [] } = {}) {
-  const { host, joined, dataDir } = await loadBundle(BUNDLES.codemode.outfile, { tools, env, metadataDelayMs, history });
+export async function loadExtension({ tools = [], env = {}, metadataDelayMs = 0, history = [], dataDir: requestedDir } = {}) {
+  const { host, joined, dataDir } = await loadBundle(BUNDLES.codemode.outfile, { tools, env, metadataDelayMs, history, dataDir: requestedDir });
   const handlers = new Map(joined.tools.map((t) => [t.name, t.handler]));
   let toolCalls = 0;
   // Each call gets the id call-<n>; `signal` and `agentId` are passed in the invocation.
   const call = (name, { args, signal, agentId }) =>
     handlers.get(name)(args, { sessionId: host.session.sessionId, toolCallId: `call-${++toolCalls}`, toolName: name, arguments: args, signal, agentId });
-  const files = readConfig({ CODEMODE_DATA_DIR: dataDir }).files;
+  const files = dataFiles(dataDir);
   return {
+    files,
     calls: host.calls,
     callsStartedAfter: (time) => host.calls.filter((c) => c.startedAt > time),
     emit: host.emit,

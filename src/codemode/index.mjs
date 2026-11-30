@@ -39,12 +39,12 @@ const toolsFor = async (agentId) => {
   await historyRead;
   return scopes.scope(await catalog.load(), agentId);
 };
-const shapes = createShapeStore(config.files.shapes);
+const shapes = createShapeStore({ file: config.files.shapes, log });
 const sandbox = createSandbox({
   toolsFor,
   shapes,
   execute: (request) => session.rpc.tools.execute(request),
-  record: createLedger({ file: config.files.ledger, currentSessionId: () => session?.sessionId }),
+  record: createLedger({ files: config.files, policy: config.ledger, currentSessionId: () => session?.sessionId, log }),
   limits: config.limits,
   log,
 });
