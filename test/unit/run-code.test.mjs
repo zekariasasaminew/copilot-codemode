@@ -34,7 +34,10 @@ describe('run_code', () => {
 
     await ext.runCode('return await probe.list_items({ count: 2 });');
 
-    assert.deepEqual(ext.calls, [{ name: 'probe-list_items', arguments: { count: 2 } }]);
+    assert.deepEqual(
+      ext.calls.map(({ name, arguments: args }) => ({ name, arguments: args })),
+      [{ name: 'probe-list_items', arguments: { count: 2 } }],
+    );
   });
 
   it('should throw a denied inner call into the script as an error it can catch', async () => {

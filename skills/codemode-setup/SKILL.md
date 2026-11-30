@@ -80,7 +80,9 @@ Environment variables read when the extension starts:
 |---|---|---|
 | `CODEMODE_DATA_DIR` | `~/.copilot/codemode` | Ledger, learned return shapes, log |
 | `CODEMODE_WALL_MS` | `180000` | Wall-clock limit per run |
+| `CODEMODE_CALL_TIMEOUT_MS` | `120000` | Time one inner call may take before the script gets a timeout error (the call itself may still complete) |
 | `CODEMODE_MAX_CALLS` | `300` | Tool calls allowed per run |
+| `CODEMODE_MEMORY_MB` | `256` | Script heap limit per run |
 | `CODEMODE_RETURN_CHARS` | `24000` | Result size before truncation (the full value stays in `$last`) |
 | `CODEMODE_GUIDE` | on | `off` stops the guide from adding run_code hints |
 | `CODEMODE_NUDGE_SAME` / `CODEMODE_NUDGE_ANY` | `3` / `4` | Direct calls to one MCP tool, or to any MCP tools, in one turn before the guide suggests run_code |

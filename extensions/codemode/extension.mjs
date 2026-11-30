@@ -3752,13 +3752,13 @@ function readConfig(env) {
     },
     limits: {
       wallMs: Number(env.CODEMODE_WALL_MS) || 18e4,
-      callTimeoutMs: 12e4,
+      callTimeoutMs: Number(env.CODEMODE_CALL_TIMEOUT_MS) || 12e4,
       maxCalls: Number(env.CODEMODE_MAX_CALLS) || 300,
       concurrency: 8,
       returnChars: Number(env.CODEMODE_RETURN_CHARS) || 24e3,
       logChars: 4e3,
       carryChars: 2e6,
-      memoryBytes: 256 * 2 ** 20,
+      memoryBytes: (Number(env.CODEMODE_MEMORY_MB) || 256) * 2 ** 20,
       stackBytes: 2 ** 20
     }
   };
@@ -3766,13 +3766,23 @@ function readConfig(env) {
 
 // src/codemode/ledger.mjs
 import { appendFileSync } from "node:fs";
+
+// src/codemode/call-status.mjs
+var CALL_STATUS = Object.freeze({ queued: "queued", sent: "sent", cancelled: "cancelled", timeout: "timeout", error: "error" });
+var isCancelled = (t) => t.type === CALL_STATUS.cancelled;
+var isUnfinished = (t) => t.type === CALL_STATUS.sent;
+var isPending = (t) => t.type === CALL_STATUS.queued || isUnfinished(t);
+var isFailed = (t) => !t.ok && !isCancelled(t) && !isPending(t);
+var sentCalls = (trace) => trace.filter((t) => !isCancelled(t));
+
+// src/codemode/ledger.mjs
 var RETURNED_EXCERPT_CHARS = 4e3;
 function createLedger({ file, currentSessionId }) {
   return function record({ ok, run, text, error }) {
     const keptChars = run.trace.reduce((n, t) => n + t.chars, 0);
     appendFileSync(
       file,
-      `${JSON.stringify({ at: new Date(run.started).toISOString(), session: currentSessionId(), ok, ms: Date.now() - run.started, calls: run.trace.length, keptChars, returnedChars: text.length, error, returned: text.slice(0, RETURNED_EXCERPT_CHARS), trace: run.trace })}
+      `${JSON.stringify({ at: new Date(run.started).toISOString(), session: currentSessionId(), ok, ms: Date.now() - run.started, calls: sentCalls(run.trace).length, keptChars, returnedChars: text.length, error, returned: text.slice(0, RETURNED_EXCERPT_CHARS), trace: run.trace })}
 `
     );
   };
@@ -3797,12 +3807,6 @@ async function newQuickJSWASMModuleFromVariant(variantOrPromise) {
 }
 function smartUnwrap(val) {
   return val && "default" in val && val.default ? val.default && "default" in val.default && val.default.default ? val.default.default : val.default : val;
-}
-function shouldInterruptAfterDeadline(deadline) {
-  let deadlineAsNumber = typeof deadline == "number" ? deadline : deadline.getTime();
-  return function() {
-    return Date.now() > deadlineAsNumber;
-  };
 }
 
 // src/codemode/text.mjs
@@ -3841,13 +3845,30 @@ function normalizeResult(res, log2) {
 // src/codemode/invoke.mjs
 var MAX_SIBLINGS_LISTED = 40;
 var ERROR_EXCERPT_CHARS = 1500;
-function createLimiter(concurrency) {
+var CallTimeout = class extends Error {
+};
+function createLimiter(concurrency, signal) {
   let active = 0;
   const waiting = [];
-  return {
-    acquire: () => active < concurrency ? (active++, Promise.resolve()) : new Promise((r) => waiting.push(r)),
-    release: () => waiting.length ? waiting.shift()() : active--
-  };
+  signal.addEventListener(
+    "abort",
+    () => waiting.splice(0).forEach((w) => {
+      w.onCancel();
+      w.reject(signal.reason);
+    }),
+    { once: true }
+  );
+  const release = () => waiting.length ? waiting.shift().resolve() : active--;
+  async function acquire({ onCancel }) {
+    if (active < concurrency) active++;
+    else await new Promise((resolve, reject) => waiting.push({ resolve, reject, onCancel }));
+    if (signal.aborted) {
+      onCancel();
+      release();
+      throw signal.reason;
+    }
+  }
+  return { acquire, release };
 }
 var unknownFunction = (name, hint) => new Error(`Unknown function ${name}. ${hint}`);
 var namespacesHint = (fns) => `Namespaces: ${namespacesOf(fns).join(", ")}`;
@@ -3863,12 +3884,14 @@ function findByToolName(fns, name) {
   if (entry) return entry;
   throw unknownFunction(name, namespacesHint(fns));
 }
-var withTimeout = (promise, ms) => Promise.race([
-  promise,
-  sleep(ms).then(() => {
-    throw new Error(`timed out after ${ms} ms`);
-  })
-]);
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new CallTimeout()), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+var callFailure = (err, fn, timeoutMs) => err instanceof CallTimeout ? { type: CALL_STATUS.timeout, error: new Error(`${fn} timed out after ${timeoutMs} ms. It may still complete: check its effect before retrying it.`) } : { type: CALL_STATUS.error, error: err };
 function parseJson(text) {
   try {
     return JSON.parse(text);
@@ -3876,17 +3899,24 @@ function parseJson(text) {
     return text;
   }
 }
-function createInvoker({ fns, trace, execute, shapes: shapes2, limits, log: log2 }) {
-  const limiter = createLimiter(limits.concurrency);
+function createInvoker({ fns, trace, execute, shapes: shapes2, limits, log: log2, signal }) {
+  const limiter = createLimiter(limits.concurrency, signal);
   return async function invoke(ns, fn, args) {
+    if (signal.aborted) throw signal.reason;
     const entry = ns ? findByQualifiedName(fns, ns, fn) : findByToolName(fns, fn);
     if (trace.length >= limits.maxCalls) throw new Error(`Call budget exhausted (${limits.maxCalls} calls per run)`);
-    const t = { fn: qualifiedName(entry), method: args?.method, ms: 0, chars: 0, ok: false };
+    const t = { fn: qualifiedName(entry), method: args?.method, ms: 0, chars: 0, ok: false, type: CALL_STATUS.queued };
     trace.push(t);
-    await limiter.acquire();
+    await limiter.acquire({ onCancel: () => t.type = CALL_STATUS.cancelled });
     const t0 = Date.now();
     try {
-      const r = normalizeResult(await withTimeout(execute({ name: entry.name, arguments: args ?? {} }), limits.callTimeoutMs), log2);
+      t.type = CALL_STATUS.sent;
+      const raw = await withTimeout(execute({ name: entry.name, arguments: args ?? {} }), limits.callTimeoutMs).catch((err) => {
+        const failure = callFailure(err, t.fn, limits.callTimeoutMs);
+        t.type = failure.type;
+        throw failure.error;
+      });
+      const r = normalizeResult(raw, log2);
       t.chars = r.text?.length ?? 0;
       t.type = r.type ?? "success";
       if (r.spilled) t.spilled = true;
@@ -3921,6 +3951,9 @@ ${body}
 
 // src/codemode/quickjs-run.mjs
 var PRELUDE = `
+const __stringify = JSON.stringify.bind(JSON);
+const __then = Promise.prototype.then;
+const __apply = Reflect.apply;
 const __mk = (ns) => new Proxy({}, { get: (_, fn) => (typeof fn !== 'string' || fn === 'then') ? undefined
   : async (input = {}) => JSON.parse(await __call(ns, fn, JSON.stringify(input ?? {}))) });
 const __fmt = (a) => a.map((x) => typeof x === 'string' ? x : JSON.stringify(x)).join(' ');
@@ -3928,15 +3961,33 @@ globalThis.console = { log: (...a) => __log(__fmt(a)), info: (...a) => __log(__f
 globalThis.callTool = async (name, input = {}) => JSON.parse(await __call('', String(name), JSON.stringify(input ?? {})));
 `;
 var namespaceSetup = (fns) => namespacesOf(fns).map((ns) => `globalThis[${JSON.stringify(ns)}] = __mk(${JSON.stringify(ns)});`).join("\n");
-var wrapProgram = (js) => `(async () => { const __r = await ${js}(); return JSON.stringify({ v: __r === undefined ? null : __r, s: globalThis.state ?? {} }); })()`;
+var wrapProgram = (js) => `(async () => { const __r = await ${js}();
+  const __json = (v, name, rule) => {
+    let j;
+    try { j = __stringify(v); } catch (e) { throw new TypeError('run_code could not serialize ' + name + ': ' + e.message); }
+    if (j === undefined) throw new TypeError('run_code can only ' + rule + ', not a ' + typeof v);
+    return j;
+  };
+  return { __proto__: null, v: __json(__r === undefined ? null : __r, 'the return value', 'return JSON values'), s: __json(globalThis.state ?? {}, 'state', 'keep JSON values in state') };
+})()`;
 var describeError = (e) => typeof e === "object" && e ? `${e.name ?? "Error"}: ${e.message}${e.stack ? `
-${String(e.stack).split("\n").slice(0, 4).join("\n")}` : ""}` : String(e);
-function bindCall(vm, runtime, invoke, isAlive) {
+${String(e.stack).split("\n").slice(0, 4).join("\n")}` : ""}` : String(e) || "The script threw an empty value";
+function runJobs(vm, runtime, fail) {
+  try {
+    const res = runtime.executePendingJobs();
+    if (res.error) fail(new Error(dumpedError(vm, res.error)));
+    res.dispose();
+  } catch (err) {
+    fail(err);
+  }
+}
+function bindCall(vm, runtime, invoke, { isAlive, deferreds, fail }) {
   const callFn = vm.newFunction("__call", (nsH, fnH, argsH) => {
     const ns = vm.getString(nsH);
     const fn = vm.getString(fnH);
     const args = JSON.parse(vm.getString(argsH));
     const deferred = vm.newPromise();
+    deferreds.add(deferred);
     invoke(ns, fn, args).then((value) => {
       if (!isAlive()) return;
       const h = vm.newString(JSON.stringify(value === void 0 ? null : value));
@@ -3948,7 +3999,10 @@ function bindCall(vm, runtime, invoke, isAlive) {
       deferred.reject(h);
       h.dispose();
     });
-    deferred.settled.then(() => isAlive() && runtime.executePendingJobs());
+    deferred.settled.then(() => {
+      deferreds.delete(deferred);
+      if (isAlive()) runJobs(vm, runtime, fail);
+    });
     return deferred.handle;
   });
   vm.setProp(vm.global, "__call", callFn);
@@ -3964,107 +4018,211 @@ function bindLog(vm, logs, limit) {
   vm.setProp(vm.global, "__log", logFn);
   logFn.dispose();
 }
-function takeOutcome(vm, res, limits) {
-  if (res.timeout) return { kind: "failed", error: `Wall-clock limit of ${limits.wallMs / 1e3} s reached` };
-  if (res.error) {
-    const e = vm.dump(res.error);
-    res.error.dispose();
-    return { kind: "failed", error: describeError(e) };
+var aborted = (signal) => new Promise((resolve) => signal.aborted ? resolve() : signal.addEventListener("abort", () => resolve(), { once: true }));
+var failed = (error) => ({ kind: "failed", error });
+var REPORTER = "(p, done, failed) => __apply(__then, p, [(r) => done(r.v, r.s), failed])";
+var isJson = (text) => {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
   }
-  const out = JSON.parse(vm.getString(res.value));
-  res.value.dispose();
-  return { kind: "returned", value: out.v, state: JSON.stringify(out.s ?? {}) };
+};
+var returnedOutcome = (json, state) => isJson(json) && isJson(state) ? { kind: "returned", json, state } : failed("run_code got a result or state that is not JSON");
+function dumpedError(vm, e) {
+  try {
+    return describeError(vm.dump(e));
+  } catch (err) {
+    return err.message;
+  }
 }
-async function runProgram(vm, runtime, { js, fns, carried, limits }) {
+function startProgram(vm, js) {
+  return new Promise((resolve) => {
+    const reporter = vm.unwrapResult(vm.evalCode(REPORTER));
+    const done = vm.newFunction("done", (v, s) => resolve(returnedOutcome(vm.getString(v), vm.getString(s))));
+    const fail = vm.newFunction("failed", (e) => resolve(failed(dumpedError(vm, e))));
+    const handles = [reporter, done, fail];
+    try {
+      const program = vm.unwrapResult(vm.evalCode(wrapProgram(js), "run_code.js"));
+      handles.push(program);
+      vm.unwrapResult(vm.callFunction(reporter, vm.undefined, program, done, fail)).dispose();
+    } finally {
+      handles.forEach((h) => h.dispose());
+    }
+  });
+}
+var CarriedUnloadable = class extends Error {
+};
+function loadCarried(vm, carried) {
+  try {
+    vm.unwrapResult(vm.evalCode(`globalThis.state = JSON.parse(${JSON.stringify(carried.state)});
+globalThis.$last = JSON.parse(${JSON.stringify(carried.last)});`)).dispose();
+  } catch (err) {
+    throw new CarriedUnloadable(`run_code could not load state and $last from the previous run (${err.message}), so both are reset`);
+  }
+}
+async function runProgram(vm, runtime, { js, fns, carried, signal, fail }) {
   vm.unwrapResult(vm.evalCode(PRELUDE)).dispose();
-  vm.unwrapResult(vm.evalCode(`${namespaceSetup(fns)}
-globalThis.state = ${carried.state};
-globalThis.$last = ${carried.last};`)).dispose();
-  const promiseHandle = vm.unwrapResult(vm.evalCode(wrapProgram(js), "run_code.js"));
-  const settled = vm.resolvePromise(promiseHandle);
-  promiseHandle.dispose();
-  runtime.executePendingJobs();
-  return takeOutcome(vm, await Promise.race([settled, sleep(limits.wallMs).then(() => ({ timeout: true }))]), limits);
+  vm.unwrapResult(vm.evalCode(namespaceSetup(fns))).dispose();
+  loadCarried(vm, carried);
+  const settled = startProgram(vm, js);
+  runJobs(vm, runtime, fail);
+  const outcome = await Promise.race([settled, aborted(signal)]);
+  return signal.aborted ? failed(signal.reason.message) : outcome;
 }
-async function evaluate(QuickJS, { js, fns, invoke, run, carried, limits, keepState }) {
+function teardown(vm, runtime, deferreds) {
+  try {
+    deferreds.forEach((d) => d.dispose());
+    vm.dispose();
+    runtime.dispose();
+    return void 0;
+  } catch (err) {
+    return err;
+  }
+}
+async function evaluate(QuickJS, { js, fns, invoke, run, carried, limits, controller, endAtDeadline }) {
+  const { signal } = controller;
+  const fail = (err) => controller.abort(err);
   const runtime = QuickJS.newRuntime();
   runtime.setMemoryLimit(limits.memoryBytes);
   runtime.setMaxStackSize(limits.stackBytes);
-  runtime.setInterruptHandler(shouldInterruptAfterDeadline(run.started + limits.wallMs));
+  runtime.setInterruptHandler(() => {
+    if (Date.now() > run.deadline) endAtDeadline();
+    return signal.aborted;
+  });
   const vm = runtime.newContext();
   let alive = true;
-  bindCall(vm, runtime, invoke, () => alive);
+  const deferreds = /* @__PURE__ */ new Set();
+  bindCall(vm, runtime, invoke, { isAlive: () => alive, deferreds, fail });
   bindLog(vm, run.logs, limits.logChars);
+  let outcome;
   try {
-    const outcome = await runProgram(vm, runtime, { js, fns, carried, limits });
-    if (outcome.kind === "returned") keepState(outcome.state);
-    return outcome;
+    outcome = await runProgram(vm, runtime, { js, fns, carried, signal, fail });
   } catch (err) {
-    return { kind: "failed", error: err.message };
-  } finally {
-    alive = false;
-    vm.dispose();
-    runtime.dispose();
+    outcome = err instanceof CarriedUnloadable ? { kind: "carried-unloadable", error: err.message } : failed(err.message);
   }
+  controller.abort(new Error("The run ended before this call was sent"));
+  alive = false;
+  return { outcome, teardownError: teardown(vm, runtime, deferreds) };
 }
 
 // src/codemode/run-result.mjs
 var MAX_COMPLETED_LISTED = 20;
-var logsOf = (run) => run.logs.length ? { logs: run.logs } : {};
-function successText(value, full, run, limits) {
-  let result = value;
-  let truncated;
-  if (full.length > limits.returnChars) {
-    result = `${full.slice(0, limits.returnChars)}\u2026`;
-    truncated = { totalChars: full.length, hint: "Return a narrower projection; the full value is in $last for the next run." };
-  }
-  const failed = run.trace.filter((t) => !t.ok).map((t) => `${t.fn}: ${t.type ?? "error"}`);
-  return JSON.stringify({ result, ...logsOf(run), calls: run.trace.length, ...failed.length ? { failed } : {}, ...truncated ? { truncated } : {} });
+var countByFunction = (entries) => entries.reduce((counts, t) => ({ ...counts, [t.fn]: (counts[t.fn] ?? 0) + 1 }), {});
+var nonEmpty = (fields) => Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== void 0 && (typeof v !== "object" || Object.keys(v).length)));
+var leftBehind = (run) => ({ cancelled: countByFunction(run.trace.filter(isCancelled)), unfinished: countByFunction(run.trace.filter(isUnfinished)) });
+var withRawResult = (json, rest) => `{"result":${json},${JSON.stringify(rest).slice(1)}`;
+function successText(json, run, { returnChars, truncationHint, warnings }) {
+  const truncated = json.length > returnChars ? { totalChars: json.length, hint: truncationHint } : void 0;
+  const result = truncated ? JSON.stringify(`${json.slice(0, returnChars)}\u2026`) : json;
+  const failed2 = run.trace.filter(isFailed).map((t) => `${t.fn}: ${t.type}`);
+  return withRawResult(result, nonEmpty({ logs: run.logs, calls: sentCalls(run.trace).length, failed: failed2, truncated, ...leftBehind(run), warnings }));
 }
-var failureText = (message, run) => JSON.stringify({ error: message, ...logsOf(run), calls: run.trace.length, completed: run.trace.filter((t) => t.ok).map((t) => t.fn).slice(0, MAX_COMPLETED_LISTED) });
+var failureText = (message, run) => JSON.stringify({
+  error: message,
+  ...nonEmpty({ logs: run.logs }),
+  calls: sentCalls(run.trace).length,
+  completed: run.trace.filter((t) => t.ok).map((t) => t.fn).slice(0, MAX_COMPLETED_LISTED),
+  ...nonEmpty(leftBehind(run))
+});
 
-// src/codemode/sandbox.mjs
-function carryState(carried, state, limits) {
-  if (state.length <= limits.carryChars) carried.state = state;
-}
-function carryLast(carried, full, limits) {
-  carried.last = full.length <= limits.carryChars ? full : "null";
-}
+// src/codemode/serial.mjs
 function serialize(fn) {
   let queue = Promise.resolve();
-  return (args) => {
-    const next = queue.then(() => fn(args));
+  return (...args) => {
+    const next = queue.then(() => fn(...args));
     queue = next.catch(() => {
     });
     return next;
   };
 }
+
+// src/codemode/sandbox.mjs
+var CANCELLED = "Run cancelled: Copilot aborted the run_code call";
+var HINT_IN_LAST = "Return a narrower projection; the full value is in $last for the next run.";
+var HINT_NARROWER = "Return a narrower projection.";
+var fitsCarry = (json, limits) => json.length <= limits.carryChars;
+var overLimit = (json, limits) => `${json.length} characters is over the ${limits.carryChars} limit`;
+function watchRun(controller, { cancel, deadline, endAtDeadline }) {
+  const timer = setTimeout(endAtDeadline, deadline - Date.now());
+  const onCancel = () => controller.abort(new Error(CANCELLED));
+  cancel?.addEventListener("abort", onCancel, { once: true });
+  if (cancel?.aborted) onCancel();
+  return () => {
+    clearTimeout(timer);
+    cancel?.removeEventListener("abort", onCancel);
+  };
+}
+function spentReason(module, teardownError, limits) {
+  if (teardownError) return { teardownError: teardownError.message };
+  const wasmBytes = module.getWasmMemory().buffer.byteLength;
+  return wasmBytes > limits.memoryBytes ? { wasmBytes } : void 0;
+}
 function createSandbox({ catalog: catalog2, shapes: shapes2, execute, record, limits, log: log2 }) {
-  const quickjs = newQuickJSWASMModuleFromVariant(src_default);
+  let quickjs = newQuickJSWASMModuleFromVariant(src_default);
   const carried = { state: "{}", last: "null" };
+  function renewIfSpent(module, teardownError) {
+    const reason = spentReason(module, teardownError, limits);
+    if (!reason) return;
+    quickjs = newQuickJSWASMModuleFromVariant(src_default);
+    log2("quickjs module recycled", reason);
+  }
   function fail(message, run) {
     const text = failureText(message, run);
     record({ ok: false, run, text, error: message });
     return { textResultForLlm: text, resultType: "failure", error: message };
   }
-  async function runCode({ code }) {
-    const run = { started: Date.now(), trace: [], logs: [] };
+  function succeed({ json, state }, run) {
+    const keepState = fitsCarry(state, limits);
+    const keepLast = fitsCarry(json, limits);
+    if (keepState) carried.state = state;
+    carried.last = keepLast ? json : "null";
+    const warnings = [
+      !keepState && `state not saved: ${overLimit(state, limits)}, so the next run keeps the previous state`,
+      !keepLast && `$last not saved: ${overLimit(json, limits)}, so the next run sees $last as null`
+    ].filter(Boolean);
+    const text = successText(json, run, { returnChars: limits.returnChars, truncationHint: keepLast ? HINT_IN_LAST : HINT_NARROWER, warnings });
+    record({ ok: true, run, text });
+    return text;
+  }
+  async function runScript(code, { run, controller, endAtDeadline }) {
     const fns = await catalog2.load();
-    const invoke = createInvoker({ fns, trace: run.trace, execute, shapes: shapes2, limits, log: log2 });
     let js;
     try {
       js = toJs(normalizeCode(code));
     } catch (err) {
       return fail(`Syntax error: ${err.message}`, run);
     }
-    const keepState = (state) => carryState(carried, state, limits);
-    const { value, error } = await evaluate(await quickjs, { js, fns, invoke, run, carried, limits, keepState });
-    if (error) return fail(error, run);
-    const full = JSON.stringify(value);
-    carryLast(carried, full, limits);
-    const text = successText(value, full, run, limits);
-    record({ ok: true, run, text });
-    return text;
+    const module = await quickjs;
+    if (controller.signal.aborted) return fail(controller.signal.reason.message, run);
+    const invoke = createInvoker({ fns, trace: run.trace, execute, shapes: shapes2, limits, log: log2, signal: controller.signal });
+    const { outcome, teardownError } = await evaluate(module, { js, fns, invoke, run, carried, limits, controller, endAtDeadline });
+    renewIfSpent(module, teardownError);
+    switch (outcome.kind) {
+      case "failed":
+        return fail(outcome.error, run);
+      case "returned":
+        return succeed(outcome, run);
+      case "carried-unloadable":
+        carried.state = "{}";
+        carried.last = "null";
+        return fail(outcome.error, run);
+      default:
+        throw new Error(`Unknown run outcome: ${outcome.kind}`);
+    }
+  }
+  async function runCode({ code }, { signal: cancel } = {}) {
+    const started = Date.now();
+    const run = { started, deadline: started + limits.wallMs, trace: [], logs: [] };
+    const controller = new AbortController();
+    const endAtDeadline = () => controller.abort(new Error(`Wall-clock limit of ${limits.wallMs / 1e3} s reached`));
+    const stopWatching = watchRun(controller, { cancel, deadline: run.deadline, endAtDeadline });
+    try {
+      return await runScript(code, { run, controller, endAtDeadline });
+    } finally {
+      stopWatching();
+    }
   }
   return { runCode: serialize(runCode) };
 }
@@ -4213,7 +4371,7 @@ var sandbox = createSandbox({
 });
 var manifest = JSON.parse(readFileSync3(path3.join(here, "extension.json"), "utf8"));
 var handlers = {
-  run_code: (args) => sandbox.runCode(args ?? {}),
+  run_code: (args, invocation) => sandbox.runCode(args ?? {}, invocation),
   search_functions: async (args) => searchFunctions(await catalog.load(), shapes, args ?? {})
 };
 session = await sdk.joinSession({
