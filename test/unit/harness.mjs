@@ -19,7 +19,6 @@ registerHooks({
 });
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const BUNDLE = pathToFileURL(path.join(ROOT, BUNDLES.codemode.outfile)).href;
 
 const tempDirs = [];
 process.on('exit', () => tempDirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
@@ -43,7 +42,8 @@ export const tool = ({ server, name, run = () => success(null), description = ''
 };
 
 // The session object the extension sees, plus `calls`: every execute request it made, with
-// the time it started. `metadataDelayMs` delays each read of the tool list.
+// the time it started, and `emit`, which delivers a session event to the extension's
+// listeners. `metadataDelayMs` delays each read of the tool list.
 function createFakeSession({ tools, sessionId, metadataDelayMs }) {
   const byName = new Map(tools.map((t) => [t.fullName, t]));
   const calls = [];
@@ -57,8 +57,15 @@ function createFakeSession({ tools, sessionId, metadataDelayMs }) {
     await sleep(metadataDelayMs);
     return { tools: tools.map((t) => t.metadata) };
   }
-  const session = { sessionId, rpc: { tools: { getCurrentMetadata, execute } } };
-  return { session, calls };
+  const listeners = [];
+  const on = (type, handler) => {
+    const listener = { type, handler };
+    listeners.push(listener);
+    return () => listeners.splice(listeners.indexOf(listener), 1);
+  };
+  const emit = (event) => listeners.filter((l) => l.type === event.type).forEach((l) => l.handler(event));
+  const session = { sessionId, rpc: { tools: { getCurrentMetadata, execute } }, on };
+  return { session, calls, emit };
 }
 
 // Runs `load` with the given variables set, and no other CODEMODE_* variable from the
@@ -84,30 +91,47 @@ let loads = 0;
 // Loads run one at a time: each sets process.env and queues its fake session for the import.
 const oneAtATime = serialize((load) => load());
 
-// `env` sets CODEMODE_* variables for this load.
-export async function loadExtension({ tools = [], env = {}, metadataDelayMs = 0 } = {}) {
+// Imports a fresh copy of one shipped bundle under a fake session. `env` sets CODEMODE_*
+// variables for this load.
+async function loadBundle(outfile, { tools, env, metadataDelayMs }) {
   const load = ++loads;
   const dataDir = tempDataDir();
   const host = createFakeSession({ tools, sessionId: `unit-session-${load}`, metadataDelayMs });
-  let handlers;
+  let joined;
   await oneAtATime(() => {
     queueSession((config) => {
-      handlers = new Map(config.tools.map((t) => [t.name, t.handler]));
+      joined = config;
       return host.session;
     });
-    return withEnv(() => import(`${BUNDLE}?load=${load}`), { vars: { ...env, CODEMODE_DATA_DIR: dataDir } });
+    return withEnv(() => import(`${pathToFileURL(path.join(ROOT, outfile)).href}?load=${load}`), { vars: { ...env, CODEMODE_DATA_DIR: dataDir } });
   });
+  return { host, joined, dataDir };
+}
+
+export async function loadExtension({ tools = [], env = {}, metadataDelayMs = 0 } = {}) {
+  const { host, joined, dataDir } = await loadBundle(BUNDLES.codemode.outfile, { tools, env, metadataDelayMs });
+  const handlers = new Map(joined.tools.map((t) => [t.name, t.handler]));
   let toolCalls = 0;
-  // `signal` is passed as the invocation's abort signal.
-  const call = (name, { args, signal }) =>
-    handlers.get(name)(args, { sessionId: host.session.sessionId, toolCallId: `call-${++toolCalls}`, toolName: name, arguments: args, signal });
+  // Each call gets the id call-<n>; `signal` and `agentId` are passed in the invocation.
+  const call = (name, { args, signal, agentId }) =>
+    handlers.get(name)(args, { sessionId: host.session.sessionId, toolCallId: `call-${++toolCalls}`, toolName: name, arguments: args, signal, agentId });
   const files = readConfig({ CODEMODE_DATA_DIR: dataDir }).files;
   return {
     calls: host.calls,
     callsStartedAfter: (time) => host.calls.filter((c) => c.startedAt > time),
-    runCode: async (code, { signal } = {}) => readRun(await call('run_code', { args: { code }, signal })),
-    searchFunctions: (args) => call('search_functions', { args }),
+    emit: host.emit,
+    runCode: async (code, { signal, agentId } = {}) => readRun(await call('run_code', { args: { code }, signal, agentId })),
+    searchFunctions: (args, { agentId } = {}) => call('search_functions', { args, agentId }),
     ledger: () => readJsonLines(files.ledger),
     extensionLog: () => (existsSync(files.log) ? readFileSync(files.log, 'utf8') : ''),
+  };
+}
+
+// The guide bundle: `preToolUse(input)` runs its hook; `guideEvents()` reads its log.
+export async function loadGuide({ tools = [] } = {}) {
+  const { host, joined, dataDir } = await loadBundle(BUNDLES.guide.outfile, { tools, env: {}, metadataDelayMs: 0 });
+  return {
+    preToolUse: (input) => joined.hooks.onPreToolUse({ sessionId: host.session.sessionId, ...input }),
+    guideEvents: () => readJsonLines(path.join(dataDir, 'guide.jsonl')),
   };
 }
