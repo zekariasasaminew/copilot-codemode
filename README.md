@@ -61,7 +61,8 @@ The sandbox holds no credentials and can reach nothing except the tools Copilot 
 
 ```sh
 npm install
-npm run build        # bundles src/extension.mjs into extensions/codemode/extension.mjs
+npm run build        # bundles src/codemode/index.mjs into extensions/codemode/extension.mjs
+npm run test:unit    # builds, then unit-tests the bundle under a fake Copilot session (no CLI, no credits)
 npm run homes        # isolated COPILOT_HOME folders under homes/
 npm test             # 16 end-to-end tests against the real Copilot CLI
 npm run bench        # graded benchmark, see docs/benchmarks.md

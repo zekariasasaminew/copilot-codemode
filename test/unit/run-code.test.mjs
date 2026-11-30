@@ -1,0 +1,70 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { denied, loadExtension, success, tool } from './harness.mjs';
+
+const ITEMS = [
+  { id: 1, owner: 'ana' },
+  { id: 2, owner: 'ben' },
+];
+const listItems = tool({ server: 'probe', name: 'list_items', run: () => success(ITEMS) });
+const deniedWrite = tool({ server: 'probe', name: 'write_item', run: () => denied('The user rejected this tool call') });
+
+const loadProbe = () => loadExtension({ tools: [listItems, deniedWrite] });
+
+describe('run_code', () => {
+  it('should run TypeScript and return the result with the call count', async () => {
+    const ext = await loadProbe();
+
+    const out = await ext.runCode('const items: any[] = await probe.list_items({});\nreturn items.map((i) => i.owner);');
+
+    assert.deepEqual(out, { ok: true, result: ['ana', 'ben'], calls: 1 });
+  });
+
+  it('should send each inner call through the session with its arguments', async () => {
+    const ext = await loadProbe();
+
+    await ext.runCode('return await probe.list_items({ count: 2 });');
+
+    assert.deepEqual(
+      ext.host.calls.map(({ name, arguments: args }) => ({ name, args })),
+      [{ name: 'probe-list_items', args: { count: 2 } }],
+    );
+  });
+
+  it('should throw a denied inner call into the script as an error it can catch', async () => {
+    const ext = await loadProbe();
+
+    const out = await ext.runCode('try { await probe.write_item({ id: 1 }); } catch (e) { return e.message; }');
+
+    assert.deepEqual(out, { ok: true, result: 'probe.write_item denied: The user rejected this tool call', calls: 1, failed: ['probe.write_item: denied'] });
+  });
+
+  it('should return a failure naming the syntax error for code that does not parse', async () => {
+    const ext = await loadProbe();
+
+    const out = await ext.runCode('const = ;');
+
+    assert.match(out.error, /^Syntax error: /);
+  });
+
+  it('should carry state into the next run', async () => {
+    const ext = await loadProbe();
+    await ext.runCode('state.n = 41; return 1;');
+
+    const out = await ext.runCode('return state.n + 1;');
+
+    assert.equal(out.result, 42);
+  });
+
+  it('should record the counters the savings report reads in the ledger', async () => {
+    const ext = await loadProbe();
+
+    await ext.runCode('const items = await probe.list_items({});\nreturn items.map((i) => i.owner);');
+
+    const [entry] = ext.ledger();
+    assert.deepEqual(
+      { calls: entry.calls, keptChars: entry.keptChars, returnedChars: entry.returnedChars, trace: entry.trace.map(({ fn, chars, ok }) => ({ fn, chars, ok })) },
+      { calls: 1, keptChars: 47, returnedChars: 34, trace: [{ fn: 'probe.list_items', chars: 47, ok: true }] },
+    );
+  });
+});

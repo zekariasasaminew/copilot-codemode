@@ -8,10 +8,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: npm ci
+      - uses: ./.github/actions/setup
       - run: npm run build
       - run: git diff --exit-code extensions/
       - run: node --check extensions/codemode/extension.mjs && node --check extensions/codemode-guide/extension.mjs
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: npm run test:unit
