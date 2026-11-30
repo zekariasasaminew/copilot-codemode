@@ -27,7 +27,7 @@ copilot plugin install copilot-codemode@copilot-codemode
 copilot plugin list   # copilot-codemode should be listed and enabled
 ```
 
-`#v0.2.1` pins the marketplace to a release tag, so installs and updates get that release rather than whatever `main` holds. To move to a newer tag, run `copilot plugin marketplace remove copilot-codemode --force` (this also uninstalls the plugin), then the two commands above with the new tag.
+The `#<tag>` suffix pins the marketplace to a release tag, so installs and updates get that release rather than whatever `main` holds. To move to a newer tag, run `copilot plugin marketplace remove copilot-codemode --force` (this also uninstalls the plugin), then rerun `copilot plugin marketplace add zekariasasaminew/copilot-codemode#<tag>` and `copilot plugin install copilot-codemode@copilot-codemode`.
 
 `copilot plugin install zekariasasaminew/copilot-codemode` also works, but it installs whatever `main` holds, with no pin, and Copilot is deprecating direct installs.
 

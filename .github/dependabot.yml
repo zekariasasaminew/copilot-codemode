@@ -11,5 +11,5 @@ updates:
     schedule:
       interval: weekly
     groups:
-      dev-dependencies:
+      npm:
         patterns: ['*']
