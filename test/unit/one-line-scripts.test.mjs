@@ -24,6 +24,12 @@ describe('one-line scripts that compile as sent', () => {
 
     assert.equal(out.result, String.raw`C:\new\notes.txt is the file the script would pass to a tool`);
   });
+
+  it('should keep a line break escape inside a string in a script that ends in a comment', async () => {
+    const out = await run(String.raw`return ['alpha', 'beta'].join('\n'); // joined with a line break`);
+
+    assert.equal(out.result, 'alpha\nbeta');
+  });
 });
 
 describe('one-line scripts sent with escaped line breaks', () => {
