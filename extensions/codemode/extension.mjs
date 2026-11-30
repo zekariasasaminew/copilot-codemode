@@ -3555,17 +3555,17 @@ ${cause.stack}Host: ${hostStack}`), Object.assign(exception, rest), exception;
           runtimeCallbacks.freeHostRef(rt, host_ref_id);
         }, callFunction: (asyncify, ctx, this_ptr, argc, argv, fn_id) => this.handleAsyncify(asyncify, () => {
           try {
-            let vm = this.contextCallbacks.get(ctx);
-            if (!vm) throw new Error(`QuickJSContext(ctx = ${ctx}) not found for C function call "${fn_id}"`);
-            return vm.callFunction(ctx, this_ptr, argc, argv, fn_id);
+            let vm2 = this.contextCallbacks.get(ctx);
+            if (!vm2) throw new Error(`QuickJSContext(ctx = ${ctx}) not found for C function call "${fn_id}"`);
+            return vm2.callFunction(ctx, this_ptr, argc, argv, fn_id);
           } catch (error) {
             return console.error("[C to host error: returning null]", error), 0;
           }
         }), shouldInterrupt: (asyncify, rt) => this.handleAsyncify(asyncify, () => {
           try {
-            let vm = this.runtimeCallbacks.get(rt);
-            if (!vm) throw new Error(`QuickJSRuntime(rt = ${rt}) not found for C interrupt`);
-            return vm.shouldInterrupt(rt);
+            let vm2 = this.runtimeCallbacks.get(rt);
+            if (!vm2) throw new Error(`QuickJSRuntime(rt = ${rt}) not found for C interrupt`);
+            return vm2.shouldInterrupt(rt);
           } catch (error) {
             return console.error("[C to host interrupt: returning error]", error), 1;
           }
@@ -3644,11 +3644,11 @@ Attempted to suspend at:`);
       }
       evalCode(code, options = {}) {
         return Scope.withScope((scope) => {
-          let vm = scope.manage(this.newContext());
-          applyModuleEvalRuntimeOptions(vm.runtime, options);
-          let result = vm.evalCode(code, "eval.js");
-          if (options.memoryLimitBytes !== void 0 && vm.runtime.setMemoryLimit(-1), result.error) throw vm.dump(scope.manage(result.error));
-          return vm.dump(scope.manage(result.value));
+          let vm2 = scope.manage(this.newContext());
+          applyModuleEvalRuntimeOptions(vm2.runtime, options);
+          let result = vm2.evalCode(code, "eval.js");
+          if (options.memoryLimitBytes !== void 0 && vm2.runtime.setMemoryLimit(-1), result.error) throw vm2.dump(scope.manage(result.error));
+          return vm2.dump(scope.manage(result.value));
         });
       }
       getWasmMemory() {
@@ -3874,7 +3874,7 @@ function readConfig(env) {
 import { appendFileSync, existsSync, readFileSync, renameSync, statSync } from "node:fs";
 
 // src/codemode/call-status.mjs
-var CALL_STATUS = Object.freeze({ queued: "queued", sent: "sent", cancelled: "cancelled", timeout: "timeout", error: "error" });
+var CALL_STATUS = Object.freeze({ queued: "queued", sent: "sent", cancelled: "cancelled", timeout: "timeout", error: "error", spillRejected: "spill-rejected" });
 var isCancelled = (t) => t.type === CALL_STATUS.cancelled;
 var isUnfinished = (t) => t.type === CALL_STATUS.sent;
 var isPending = (t) => t.type === CALL_STATUS.queued || isUnfinished(t);
@@ -3968,26 +3968,30 @@ import { readFileSync as readFileSync2 } from "node:fs";
 import os2 from "node:os";
 import path2 from "node:path";
 var SPILL = /^Output too large to read at once \([^)]*\)\. Saved to: (.+?)\r?\n/;
-var SPILL_NAME = /^\d+-copilot-tool-output-[0-9a-f]+\.txt$/;
+var SPILL_NAME = /^\d+-copilot-tool-output-(?:\d+-)?[0-9a-f-]+\.txt$/;
+var isSpillFile = (file) => path2.dirname(file).toLowerCase() === path2.resolve(os2.tmpdir()).toLowerCase() && SPILL_NAME.test(path2.basename(file));
 function unspill(text, log2) {
   const m = typeof text === "string" ? text.match(SPILL) : null;
   if (!m) return { text, spilled: false };
   const file = path2.resolve(m[1].trim());
-  if (path2.dirname(file).toLowerCase() !== path2.resolve(os2.tmpdir()).toLowerCase() || !SPILL_NAME.test(path2.basename(file))) {
+  const saved = `the result is a notice that output was saved to ${file}`;
+  if (!isSpillFile(file)) {
     log2("spill path rejected", file);
-    return { text, spilled: false };
+    return { text, spilled: "rejected", error: `${saved}, and run_code reads saved output only from Copilot's spill files in ${os2.tmpdir()}` };
   }
   try {
     return { text: readFileSync2(file, "utf8"), spilled: true };
   } catch (err) {
     log2("spill read failed", err.message);
-    return { text, spilled: false };
+    return { text, spilled: "rejected", error: `${saved}, which run_code could not read: ${err.message}` };
   }
 }
 function normalizeResult(res, log2) {
-  if (typeof res === "string") return { ok: true, ...unspill(res, log2) };
-  const raw = res?.textResultForLlm ?? (res?.contents ?? []).map((c) => c.text ?? "").join("\n");
-  return { ok: res?.resultType === "success", type: res?.resultType, error: res?.error, ...unspill(raw, log2) };
+  const ok = typeof res === "string" || res?.resultType === "success";
+  const raw = typeof res === "string" ? res : res?.textResultForLlm ?? (res?.contents ?? []).map((c) => c.text ?? "").join("\n");
+  const spill = unspill(raw, log2);
+  if (spill.spilled === "rejected") return { ok: false, type: CALL_STATUS.spillRejected, ...spill };
+  return { ok, type: res?.resultType, error: res?.error, ...spill };
 }
 
 // src/codemode/invoke.mjs
@@ -4068,7 +4072,7 @@ function createInvoker({ fns, trace, execute, shapes: shapes2, limits, log: log2
       const r = normalizeResult(raw, log2);
       t.chars = r.text?.length ?? 0;
       t.type = r.type ?? "success";
-      if (r.spilled) t.spilled = true;
+      if (r.spilled) t.spilled = r.spilled;
       if (!r.ok) throw new Error(`${t.fn} ${r.type ?? "failed"}: ${oneLine(r.error || r.text, ERROR_EXCERPT_CHARS)}`);
       t.ok = true;
       const value = parseJson(r.text);
@@ -4083,11 +4087,12 @@ function createInvoker({ fns, trace, execute, shapes: shapes2, limits, log: log2
 
 // src/codemode/normalize.mjs
 import * as nodeModule from "node:module";
+import vm from "node:vm";
 function normalizeCode(raw) {
   let code = String(raw ?? "").trim();
   const fence = code.match(/^```[a-zA-Z]*\n([\s\S]*?)\n?```$/);
   if (fence) code = fence[1].trim();
-  if (!code.includes("\n") && code.length > 80 && code.includes("\\n")) code = code.replace(/\\n/g, "\n");
+  code = withLineBreaks(code);
   if (/^async\s*(\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/.test(code) || /^async\s+function\b/.test(code)) code = `return await (${code})();`;
   return code;
 }
@@ -4096,6 +4101,19 @@ function toJs(body) {
 ${body}
 })`;
   return typeof nodeModule.stripTypeScriptTypes === "function" ? nodeModule.stripTypeScriptTypes(wrapped) : wrapped;
+}
+function withLineBreaks(code) {
+  if (code.includes("\n") || !code.includes("\\n") || compiles(code)) return code;
+  const rewritten = code.replace(/\\n/g, "\n");
+  return compiles(rewritten) ? rewritten : code;
+}
+function compiles(body) {
+  try {
+    new vm.Script(toJs(body));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // src/codemode/quickjs-run.mjs
@@ -4121,50 +4139,50 @@ var wrapProgram = (js) => `(async () => { const __r = await ${js}();
 })()`;
 var describeError = (e) => typeof e === "object" && e ? `${e.name ?? "Error"}: ${e.message}${e.stack ? `
 ${String(e.stack).split("\n").slice(0, 4).join("\n")}` : ""}` : String(e) || "The script threw an empty value";
-function runJobs(vm, runtime, fail) {
+function runJobs(vm2, runtime, fail) {
   try {
     const res = runtime.executePendingJobs();
-    if (res.error) fail(new Error(dumpedError(vm, res.error)));
+    if (res.error) fail(new Error(dumpedError(vm2, res.error)));
     res.dispose();
   } catch (err) {
     fail(err);
   }
 }
-function bindCall(vm, runtime, invoke, { isAlive, deferreds, fail }) {
-  const callFn = vm.newFunction("__call", (nsH, fnH, argsH) => {
-    const ns = vm.getString(nsH);
-    const fn = vm.getString(fnH);
-    const args = JSON.parse(vm.getString(argsH));
-    const deferred = vm.newPromise();
+function bindCall(vm2, runtime, invoke, { isAlive, deferreds, fail }) {
+  const callFn = vm2.newFunction("__call", (nsH, fnH, argsH) => {
+    const ns = vm2.getString(nsH);
+    const fn = vm2.getString(fnH);
+    const args = JSON.parse(vm2.getString(argsH));
+    const deferred = vm2.newPromise();
     deferreds.add(deferred);
     invoke(ns, fn, args).then((value) => {
       if (!isAlive()) return;
-      const h = vm.newString(JSON.stringify(value === void 0 ? null : value));
+      const h = vm2.newString(JSON.stringify(value === void 0 ? null : value));
       deferred.resolve(h);
       h.dispose();
     }).catch((err) => {
       if (!isAlive()) return;
-      const h = vm.newError(err.message);
+      const h = vm2.newError(err.message);
       deferred.reject(h);
       h.dispose();
     });
     deferred.settled.then(() => {
       deferreds.delete(deferred);
-      if (isAlive()) runJobs(vm, runtime, fail);
+      if (isAlive()) runJobs(vm2, runtime, fail);
     });
     return deferred.handle;
   });
-  vm.setProp(vm.global, "__call", callFn);
+  vm2.setProp(vm2.global, "__call", callFn);
   callFn.dispose();
 }
-function bindLog(vm, logs, limit) {
+function bindLog(vm2, logs, limit) {
   let chars = 0;
-  const logFn = vm.newFunction("__log", (h) => {
-    const line = vm.getString(h);
+  const logFn = vm2.newFunction("__log", (h) => {
+    const line = vm2.getString(h);
     if (chars < limit) logs.push(line.slice(0, limit - chars));
     chars += line.length;
   });
-  vm.setProp(vm.global, "__log", logFn);
+  vm2.setProp(vm2.global, "__log", logFn);
   logFn.dispose();
 }
 var aborted = (signal) => new Promise((resolve) => signal.aborted ? resolve() : signal.addEventListener("abort", () => resolve(), { once: true }));
@@ -4179,23 +4197,23 @@ var isJson = (text) => {
   }
 };
 var returnedOutcome = (json, state) => isJson(json) && isJson(state) ? { kind: "returned", json, state } : failed("run_code got a result or state that is not JSON");
-function dumpedError(vm, e) {
+function dumpedError(vm2, e) {
   try {
-    return describeError(vm.dump(e));
+    return describeError(vm2.dump(e));
   } catch (err) {
     return err.message;
   }
 }
-function startProgram(vm, js) {
+function startProgram(vm2, js) {
   return new Promise((resolve) => {
-    const reporter = vm.unwrapResult(vm.evalCode(REPORTER));
-    const done = vm.newFunction("done", (v, s) => resolve(returnedOutcome(vm.getString(v), vm.getString(s))));
-    const fail = vm.newFunction("failed", (e) => resolve(failed(dumpedError(vm, e))));
+    const reporter = vm2.unwrapResult(vm2.evalCode(REPORTER));
+    const done = vm2.newFunction("done", (v, s) => resolve(returnedOutcome(vm2.getString(v), vm2.getString(s))));
+    const fail = vm2.newFunction("failed", (e) => resolve(failed(dumpedError(vm2, e))));
     const handles = [reporter, done, fail];
     try {
-      const program = vm.unwrapResult(vm.evalCode(wrapProgram(js), "run_code.js"));
+      const program = vm2.unwrapResult(vm2.evalCode(wrapProgram(js), "run_code.js"));
       handles.push(program);
-      vm.unwrapResult(vm.callFunction(reporter, vm.undefined, program, done, fail)).dispose();
+      vm2.unwrapResult(vm2.callFunction(reporter, vm2.undefined, program, done, fail)).dispose();
     } finally {
       handles.forEach((h) => h.dispose());
     }
@@ -4203,27 +4221,27 @@ function startProgram(vm, js) {
 }
 var CarriedUnloadable = class extends Error {
 };
-function loadCarried(vm, carried) {
+function loadCarried(vm2, carried) {
   try {
-    vm.unwrapResult(vm.evalCode(`globalThis.state = JSON.parse(${JSON.stringify(carried.state)});
+    vm2.unwrapResult(vm2.evalCode(`globalThis.state = JSON.parse(${JSON.stringify(carried.state)});
 globalThis.$last = JSON.parse(${JSON.stringify(carried.last)});`)).dispose();
   } catch (err) {
     throw new CarriedUnloadable(`run_code could not load state and $last from the previous run (${err.message}), so both are reset`);
   }
 }
-async function runProgram(vm, runtime, { js, fns, carried, signal, fail }) {
-  vm.unwrapResult(vm.evalCode(PRELUDE)).dispose();
-  vm.unwrapResult(vm.evalCode(namespaceSetup(fns))).dispose();
-  loadCarried(vm, carried);
-  const settled = startProgram(vm, js);
-  runJobs(vm, runtime, fail);
+async function runProgram(vm2, runtime, { js, fns, carried, signal, fail }) {
+  vm2.unwrapResult(vm2.evalCode(PRELUDE)).dispose();
+  vm2.unwrapResult(vm2.evalCode(namespaceSetup(fns))).dispose();
+  loadCarried(vm2, carried);
+  const settled = startProgram(vm2, js);
+  runJobs(vm2, runtime, fail);
   const outcome = await Promise.race([settled, aborted(signal)]);
   return signal.aborted ? failed(signal.reason.message) : outcome;
 }
-function teardown(vm, runtime, deferreds) {
+function teardown(vm2, runtime, deferreds) {
   try {
     deferreds.forEach((d) => d.dispose());
-    vm.dispose();
+    vm2.dispose();
     runtime.dispose();
     return void 0;
   } catch (err) {
@@ -4240,20 +4258,20 @@ async function evaluate(QuickJS, { js, fns, invoke, run, carried, limits, contro
     if (Date.now() > run.deadline) endAtDeadline();
     return signal.aborted;
   });
-  const vm = runtime.newContext();
+  const vm2 = runtime.newContext();
   let alive = true;
   const deferreds = /* @__PURE__ */ new Set();
-  bindCall(vm, runtime, invoke, { isAlive: () => alive, deferreds, fail });
-  bindLog(vm, run.logs, limits.logChars);
+  bindCall(vm2, runtime, invoke, { isAlive: () => alive, deferreds, fail });
+  bindLog(vm2, run.logs, limits.logChars);
   let outcome;
   try {
-    outcome = await runProgram(vm, runtime, { js, fns, carried, signal, fail });
+    outcome = await runProgram(vm2, runtime, { js, fns, carried, signal, fail });
   } catch (err) {
     outcome = err instanceof CarriedUnloadable ? { kind: "carried-unloadable", error: err.message } : failed(err.message);
   }
   controller.abort(new Error("The run ended before this call was sent"));
   alive = false;
-  return { outcome, teardownError: teardown(vm, runtime, deferreds) };
+  return { outcome, teardownError: teardown(vm2, runtime, deferreds) };
 }
 
 // src/codemode/serial.mjs

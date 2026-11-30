@@ -186,7 +186,7 @@ async function runOne({ task, arm, rep }) {
     spillsSeenByModel: spillsSeen,
     runCode: ledger.length,
     innerCalls: ledger.reduce((n, l) => n + l.calls, 0),
-    innerSpills: ledger.reduce((n, l) => n + l.trace.filter((t) => t.spilled).length, 0),
+    innerSpills: ledger.reduce((n, l) => n + l.trace.filter((t) => t.spilled === true).length, 0),
     keptChars: ledger.reduce((n, l) => n + l.keptChars, 0),
     returnedChars: ledger.reduce((n, l) => n + l.returnedChars, 0),
   };
