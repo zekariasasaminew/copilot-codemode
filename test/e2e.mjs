@@ -1,6 +1,6 @@
 // End-to-end tests of the code-mode extension inside the real Copilot CLI runtime.
-// Assertions read the extension ledger, the probe server's write log and the hook audit
-// log, never the model's paraphrase.
+// Assertions read the extension ledger (with CODEMODE_LEDGER_FULL=1, so it keeps what each run
+// returned), the probe server's write log and the hook audit log, never the model's paraphrase.
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -274,7 +274,7 @@ for (const t of TESTS.filter((x) => !only || only.has(x.name))) {
     mkdirSync(hooksDir, { recursive: true });
     for (const f of ['audit.json', 'audit.mjs']) copyFileSync(path.join(here, 'hooks', f), path.join(hooksDir, f));
   }
-  const runOptions = { home, cwd: work, prompt: t.prompt, model: MODEL, env: { CODEMODE_DATA_DIR: dataDir, ...(t.env ?? {}) }, timeoutMs: 300_000 };
+  const runOptions = { home, cwd: work, prompt: t.prompt, model: MODEL, env: { CODEMODE_DATA_DIR: dataDir, CODEMODE_LEDGER_FULL: '1', ...(t.env ?? {}) }, timeoutMs: 300_000 };
   const run = t.sdkHost
     ? await runSdkHost({ ...runOptions, decide: t.sdkHost.decide })
     : await runCopilot({ ...runOptions, flags: t.flags, outPrefix: path.join(outDir, t.name) });
