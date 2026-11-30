@@ -100,4 +100,5 @@ The plugin also ships a small `codemode-guide` extension. It adds one short note
 | Tools missing in `copilot --acp` | ACP does not load extensions. Use the CLI, the app, or an SDK host with `extensions: { enabled: true }`. |
 | `Unknown function server.tool` | Call `search_functions` for exact names. MCP tools are `<server>.<tool>`; built-ins are `builtin.view`, `builtin.grep` and similar. |
 | Result says `truncated` | Return a narrower projection, or read `$last` in the next run. |
+| A call fails with `spill-rejected` | Copilot saved that tool's output to a file `run_code` does not read: it reads only Copilot's spill files in the OS temp folder. Ask the tool for less output, for example a narrower query or command. |
 | Turn it off | `copilot plugin disable copilot-codemode` (or `uninstall`). |
