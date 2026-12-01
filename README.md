@@ -30,7 +30,7 @@ When a CLI can answer in one shell command, models use it and code mode stays ou
 ## Install
 
 ```sh
-copilot plugin marketplace add zekariasasaminew/copilot-codemode#v0.2.1
+copilot plugin marketplace add zekariasasaminew/copilot-codemode#v0.3.0
 copilot plugin install copilot-codemode@copilot-codemode
 ```
 
@@ -48,16 +48,16 @@ Requires Copilot CLI 1.0.100 or newer. Nothing to `npm install`: QuickJS is bund
 
 ## How it works
 
-- **`search_functions`** turns Copilot's live tool list (MCP and allowed built-ins) into TypeScript declarations, including return shapes learned from earlier calls.
+- **`search_functions`** turns Copilot's live tool list (MCP and allowed built-ins) into TypeScript declarations, including return shapes observed in earlier results and labeled as such. A learned shape keeps only identifier keys of up to 40 characters: an object with any other key, such as a label with a space, a path or an e-mail address, shows as `Record<string, T>`, so that text is not stored in `shapes.json`. Keys that look like identifiers, such as one-word labels or logins, are kept.
 - **`run_code`** strips the TypeScript, then runs it in a fresh [QuickJS](https://github.com/justjake/quickjs-emscripten) WASM context with no network, filesystem, imports or Node APIs. Tools appear as `await github.list_pull_requests({...})` and `await builtin.view({...})`.
-- Each inner call goes back through `session.rpc.tools.execute`, which is Copilot's own tool pipeline. Deny rules, `preToolUse` hooks, approval prompts and MCP credentials apply to every call exactly as if the model had made it.
-- Large results that Copilot spills to temp files are read back, so the script sees the full data. The model sees only what the script returns, capped at 24K characters. `state` and `$last` carry values between runs.
-- Every run is appended to `~/.copilot/codemode/ledger.jsonl`. `scripts/savings.mjs` summarizes it.
+- Each inner call goes back through `session.rpc.tools.execute`, which is Copilot's own tool pipeline, so deny rules, `preToolUse` hooks, approval prompts and MCP credentials apply to it as they do to a direct call. A `run_code` call from a subagent can call only the tools that subagent may use. Each inner call has the id `<run_code call id>/<n>`, so a hook or an approval prompt can tell which script made it.
+- Large results that Copilot spills to temp files, from MCP tools or built-in shells, are read back, so the script sees the full data. A spill notice that points anywhere else fails the call instead of reaching the script as data. The model sees only what the script returns, capped at 24K characters. `state` and `$last` carry values between runs.
+- Every run adds one line to `~/.copilot/codemode/ledger.jsonl`: when, which session and agent, whether it succeeded, how long it took, how many calls it made, how many characters the tools returned and the run sent back, and a trace of each call (tool, call id, `method` argument, status, time, size). It does not keep what the run sent back to the model, its result or error, since that can hold tool output; set `CODEMODE_LEDGER_FULL=1` to keep the first 4000 characters of it. Past 5 MB the file moves to `ledger.1.jsonl`, replacing the older copy. `scripts/savings.mjs` summarizes both files. To clear them, delete `~/.copilot/codemode/ledger*.jsonl`; do so after upgrading from 0.2.1 or earlier, whose ledger kept the first 4000 characters of every result.
 - A second, tiny extension (`codemode-guide`) helps the model pick code mode in busy setups with many tools and skills. It adds one short note about `run_code` at the start of a session, and a one-time hint when the model starts calling the same MCP tool over and over. It only adds context and never blocks a call. Set `CODEMODE_GUIDE=off` to disable it.
 
 ## Security
 
-The sandbox holds no credentials and can reach nothing except the tools Copilot already lets the session use. `run_code` asks for the extension permission to skip its own prompt once, because it has no effects of its own: every tool call inside it is still checked, prompted and hooked individually. The e2e suite proves this, with deny rules, hook denials, out-of-workspace reads, runaway loops and spoofed spill paths among its 16 tests.
+The sandbox holds no credentials and can reach nothing except the tools Copilot already lets the session use. `run_code` asks for the extension permission to skip its own prompt once, because it has no effects of its own: every tool call inside it is still checked, prompted and hooked individually. The e2e suite checks this against the real CLI: deny rules, hook denials, an approval prompt for each inner call (through an SDK host), subagent tool lists, out-of-workspace reads, runaway loops and spoofed spill paths.
 
 ## Limits
 
@@ -72,7 +72,7 @@ npm install
 npm run build        # bundles src/codemode/index.mjs into extensions/codemode/extension.mjs
 npm run test:unit    # builds, unit-tests the bundle under a fake Copilot session, and checks pinned actions and install docs (no CLI, no credits)
 npm run homes        # isolated COPILOT_HOME folders under homes/
-npm test             # 16 end-to-end tests against the real Copilot CLI
+npm test             # end-to-end tests against the real Copilot CLI (uses AI credits)
 npm run bench        # graded benchmark, see docs/benchmarks.md
 ```
 

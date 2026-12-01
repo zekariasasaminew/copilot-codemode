@@ -4,6 +4,7 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isInnerCallId } from './inner-call-id.mjs';
 
 let sdk;
 try {
@@ -57,8 +58,8 @@ const hooks = {
     return { additionalContext: INTRO };
   },
   onPreToolUse: async (input) => {
-    // Calls made from inside run_code arrive with a synthetic "direct-<tool>" call id.
-    if (OFF || String(input.toolCallId ?? '').startsWith('direct-')) return;
+    // Calls made from inside run_code are already batched.
+    if (OFF || isInnerCallId(String(input.toolCallId ?? ''))) return;
     const fn = await isMcp(input.toolName);
     if (!fn) return;
     const turn = turnOf(input);
