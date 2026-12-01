@@ -22,7 +22,7 @@ Every inner call still goes through Copilot's permission rules, hooks and approv
 ### Copilot CLI
 
 ```sh
-copilot plugin marketplace add zekariasasaminew/copilot-codemode#v0.2.1
+copilot plugin marketplace add zekariasasaminew/copilot-codemode#v0.3.0
 copilot plugin install copilot-codemode@copilot-codemode
 copilot plugin list   # copilot-codemode should be listed and enabled
 ```
@@ -61,7 +61,7 @@ The log at `~/.copilot/codemode/extension.log` shows a `joined` line and a `cata
 
 ## Measure savings
 
-Every run is recorded in `~/.copilot/codemode/ledger.jsonl`. Summarize it:
+Every run is recorded in `~/.copilot/codemode/ledger.jsonl`, which moves to `ledger.1.jsonl` past 5 MB. The ledger keeps counts, timings and the tools each run called, not what the run returned. Summarize both files:
 
 ```sh
 node "<plugin dir>/scripts/savings.mjs"
@@ -80,8 +80,11 @@ Environment variables read when the extension starts:
 |---|---|---|
 | `CODEMODE_DATA_DIR` | `~/.copilot/codemode` | Ledger, learned return shapes, log |
 | `CODEMODE_WALL_MS` | `180000` | Wall-clock limit per run |
+| `CODEMODE_CALL_TIMEOUT_MS` | `120000` | Time one inner call may take before the script gets a timeout error (the call itself may still complete) |
 | `CODEMODE_MAX_CALLS` | `300` | Tool calls allowed per run |
+| `CODEMODE_MEMORY_MB` | `256` | Script heap limit per run |
 | `CODEMODE_RETURN_CHARS` | `24000` | Result size before truncation (the full value stays in `$last`) |
+| `CODEMODE_LEDGER_FULL` | off | `1` keeps the first 4000 characters of each run's result or error in the ledger. It can hold tool output, so leave it off outside tests |
 | `CODEMODE_GUIDE` | on | `off` stops the guide from adding run_code hints |
 | `CODEMODE_NUDGE_SAME` / `CODEMODE_NUDGE_ANY` | `3` / `4` | Direct calls to one MCP tool, or to any MCP tools, in one turn before the guide suggests run_code |
 
@@ -97,4 +100,5 @@ The plugin also ships a small `codemode-guide` extension. It adds one short note
 | Tools missing in `copilot --acp` | ACP does not load extensions. Use the CLI, the app, or an SDK host with `extensions: { enabled: true }`. |
 | `Unknown function server.tool` | Call `search_functions` for exact names. MCP tools are `<server>.<tool>`; built-ins are `builtin.view`, `builtin.grep` and similar. |
 | Result says `truncated` | Return a narrower projection, or read `$last` in the next run. |
+| A call fails with `spill-rejected` | Copilot saved that tool's output to a file `run_code` does not read: it reads only Copilot's spill files in the OS temp folder. Ask the tool for less output, for example a narrower query or command. |
 | Turn it off | `copilot plugin disable copilot-codemode` (or `uninstall`). |

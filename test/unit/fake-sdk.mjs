@@ -4,6 +4,9 @@ const pending = [];
 
 export const queueSession = (join) => pending.push(join);
 
+// Drops sessions no bundle joined, after a bundle failed to load.
+export const clearSessions = () => pending.splice(0);
+
 export async function joinSession(config = {}) {
   const join = pending.shift();
   if (!join) throw new Error('fake SDK: joinSession called with no session queued');

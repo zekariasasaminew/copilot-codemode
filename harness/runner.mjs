@@ -3,6 +3,8 @@
 import { execSync, spawn } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { readConfig } from '../src/codemode/config.mjs';
+import { readLedgerRuns } from '../src/codemode/ledger.mjs';
 
 function findLoader() {
   if (process.env.COPILOT_LOADER) return process.env.COPILOT_LOADER;
@@ -103,7 +105,4 @@ export function summarize(events, usage) {
   };
 }
 
-export const readLedger = (dir) => {
-  const f = path.join(dir, 'ledger.jsonl');
-  return existsSync(f) ? readFileSync(f, 'utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l)) : [];
-};
+export const readLedger = (dir) => readLedgerRuns(readConfig({ CODEMODE_DATA_DIR: dir }).files);
