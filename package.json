@@ -20,7 +20,7 @@
   },
   "devDependencies": {
     "@jitl/quickjs-singlefile-mjs-release-sync": "^0.32.0",
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "esbuild": "^0.28.2",
     "quickjs-emscripten-core": "^0.32.0"
   }
